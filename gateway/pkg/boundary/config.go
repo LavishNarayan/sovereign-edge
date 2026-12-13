@@ -5,7 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 
-	"github.com/sovereign-edge/sovereign-edge/control-plane/pkg/region"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/region"
 )
 
 const DefaultMaxDecompressedPayloadBytes = 4 * 1024 * 1024 // 4 MiB bomb guard

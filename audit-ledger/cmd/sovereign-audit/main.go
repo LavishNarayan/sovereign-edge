@@ -4,7 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 
-	"github.com/sovereign-edge/sovereign-edge/audit-ledger/pkg/merkle"
+	"github.com/LavishNarayan/sovereign-edge/audit-ledger/pkg/merkle"
 )
 
 func main() {

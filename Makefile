@@ -24,7 +24,13 @@ build-web:
 verify-phase0: proto test-go test-rust build-web
 	@echo "[PASS] verify-phase0 completed cleanly."
 
-verify-phase1: test-go
+verify-phase1:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go run ./control-plane/cmd/control-plane -check-config
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzParseSPIFFEAndAttestation$$ -fuzztime=10s ./control-plane/pkg/attest
+	CGO_ENABLED=$(CGO_ENABLED) go test -run=^$$ -bench=BenchmarkBloomAndExactRevocationCheck -benchmem ./control-plane/pkg/revocation
 	@echo "[PASS] verify-phase1 completed cleanly."
 
 verify-phase2: test-go

@@ -1,4 +1,4 @@
-module github.com/sovereign-edge/sovereign-edge
+module github.com/LavishNarayan/sovereign-edge
 
 go 1.27.5
 

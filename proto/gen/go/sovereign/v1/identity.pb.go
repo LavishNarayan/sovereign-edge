@@ -1547,7 +1547,7 @@ const file_identity_proto_rawDesc = "" +
 	"\x0eRevokeIdentity\x12#.sovereign.v1.RevokeIdentityRequest\x1a$.sovereign.v1.RevokeIdentityResponse\x12R\n" +
 	"\vBatchRevoke\x12 .sovereign.v1.BatchRevokeRequest\x1a!.sovereign.v1.BatchRevokeResponse\x12[\n" +
 	"\x0eQuarantineNode\x12#.sovereign.v1.QuarantineNodeRequest\x1a$.sovereign.v1.QuarantineNodeResponse\x12\\\n" +
-	"\x11StreamRevocations\x12&.sovereign.v1.StreamRevocationsRequest\x1a\x1d.sovereign.v1.RevocationDelta0\x01BPZNgithub.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
+	"\x11StreamRevocations\x12&.sovereign.v1.StreamRevocationsRequest\x1a\x1d.sovereign.v1.RevocationDelta0\x01BOZMgithub.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
 
 var (
 	file_identity_proto_rawDescOnce sync.Once

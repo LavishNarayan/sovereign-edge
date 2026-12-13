@@ -55,91 +55,104 @@ try {
     Write-Host " SOVEREIGN EDGE - VERIFICATION RUNNER ($targetPhase)" -ForegroundColor Green
     Write-Host "=================================================================" -ForegroundColor Green
 
-    # 1. Toolchain audit
-    Invoke-Step "Auditing Toolchains" {
-        go version
-        if ($LASTEXITCODE -ne 0) { throw "go missing" }
-        rustc --version
-        if ($LASTEXITCODE -ne 0) { throw "rustc missing" }
-        cargo --version
-        if ($LASTEXITCODE -ne 0) { throw "cargo missing" }
-        node --version
-        if ($LASTEXITCODE -ne 0) { throw "node missing" }
-        npm --version
-        if ($LASTEXITCODE -ne 0) { throw "npm missing" }
-        protoc --version
-        if ($LASTEXITCODE -ne 0) { throw "protoc missing" }
-        $global:LASTEXITCODE = 0
-    }
-
-    # 2. Required Architecture Docs, ADRs & Protobuf Contracts Check
-    Invoke-Step "Validating Monorepo Layout, Architecture Specs, ADRs & Protobuf Contracts" {
-        $requiredFiles = @(
-            "docs/ARCHITECTURE.md",
-            "docs/THREAT_MODEL.md",
-            "docs/PROTOCOL.md",
-            "docs/adr/0001-polyglot-go-rust.md",
-            "docs/adr/0002-raft-control-plane.md",
-            "docs/adr/0003-spiffe-regional-pki.md",
-            "docs/adr/0004-wal-backpressure.md",
-            "docs/adr/0005-merkle-transparency-log.md",
-            "proto/identity.proto",
-            "proto/policy.proto",
-            "proto/telemetry.proto",
-            "proto/audit.proto",
-            "proto/control.proto",
-            "Makefile",
-            "scripts/verify.ps1"
-        )
-        foreach ($f in $requiredFiles) {
-            if (-not (Test-Path $f)) {
-                throw "Missing required deliverable: $f"
+    switch ($targetPhase) {
+        "phase0" {
+            Invoke-Step "Auditing Toolchains" {
+                go version; if ($LASTEXITCODE -ne 0) { throw "go missing" }
+                rustc --version; if ($LASTEXITCODE -ne 0) { throw "rustc missing" }
+                cargo --version; if ($LASTEXITCODE -ne 0) { throw "cargo missing" }
+                node --version; if ($LASTEXITCODE -ne 0) { throw "node missing" }
+                npm --version; if ($LASTEXITCODE -ne 0) { throw "npm missing" }
+                protoc --version; if ($LASTEXITCODE -ne 0) { throw "protoc missing" }
+                $global:LASTEXITCODE = 0
             }
-            $len = (Get-Item $f).Length
-            if ($len -lt 200) {
-                throw "Deliverable appears empty or stubbed ($len bytes): $f"
+
+            Invoke-Step "Validating Monorepo Layout, Architecture Specs, ADRs & Protobuf Contracts" {
+                $requiredFiles = @(
+                    "docs/ARCHITECTURE.md",
+                    "docs/THREAT_MODEL.md",
+                    "docs/PROTOCOL.md",
+                    "docs/adr/0001-polyglot-go-rust.md",
+                    "docs/adr/0002-raft-control-plane.md",
+                    "docs/adr/0003-spiffe-regional-pki.md",
+                    "docs/adr/0004-wal-backpressure.md",
+                    "docs/adr/0005-merkle-transparency-log.md",
+                    "proto/identity.proto",
+                    "proto/policy.proto",
+                    "proto/telemetry.proto",
+                    "proto/audit.proto",
+                    "proto/control.proto",
+                    "Makefile",
+                    "scripts/verify.ps1"
+                )
+                foreach ($f in $requiredFiles) {
+                    if (-not (Test-Path $f)) { throw "Missing required deliverable: $f" }
+                    $len = (Get-Item $f).Length
+                    if ($len -lt 200) { throw "Deliverable appears empty or stubbed ($len bytes): $f" }
+                    Write-Host ("  [OK] {0,-45} ({1,6} bytes)" -f $f, $len)
+                }
+                $global:LASTEXITCODE = 0
             }
-            Write-Host ("  [OK] {0,-45} ({1,6} bytes)" -f $f, $len)
+
+            Invoke-Step "Regenerating & Verifying Protobuf Bindings" {
+                & "$PSScriptRoot\proto-gen.ps1"
+            }
+
+            Invoke-Step "Go Plane Verification (go vet, go build, go test -race ./...)" {
+                go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                go test -race -count=1 ./...; if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+            }
+
+            Invoke-Step "Rust Edge Agent Verification (cargo clippy -D warnings & cargo test)" {
+                Push-Location "edge-agent"
+                try {
+                    cargo clippy --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+                    cargo test; if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+                } finally {
+                    Pop-Location
+                }
+            }
+
+            Invoke-Step "Web Operations Console Verification (tsc --noEmit & vite build)" {
+                Push-Location "web"
+                try {
+                    npm run build; if ($LASTEXITCODE -ne 0) { throw "web npm run build failed" }
+                } finally {
+                    Pop-Location
+                }
+            }
         }
-        $global:LASTEXITCODE = 0
-    }
 
-    # 3. Protobuf Generation Verification
-    Invoke-Step "Regenerating & Verifying Protobuf Bindings" {
-        & "$PSScriptRoot\proto-gen.ps1"
-    }
+        "phase1" {
+            Invoke-Step "Go Vet, Build & Control-Plane Config Verification" {
+                go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                go run ./control-plane/cmd/control-plane -check-config; if ($LASTEXITCODE -ne 0) { throw "control-plane check-config failed" }
+            }
 
-    # 4. Go Vet, Build & Race-Detector Test Gate
-    Invoke-Step "Go Plane Verification (go vet, go build, go test -race ./...)" {
-        go vet ./...
-        if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
-        go build ./...
-        if ($LASTEXITCODE -ne 0) { throw "go build failed" }
-        go test -race -count=1 ./...
-        if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
-    }
+            Invoke-Step "Phase 1 Race-Detector Suite (3-Node Raft Failover, SPIFFE PKI, Nonce Replay, 100-Node Revocation Storm)" {
+                go test -race -v -count=1 ./...
+                if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+            }
 
-    # 5. Rust Edge Agent Clippy & Test Gate
-    Invoke-Step "Rust Edge Agent Verification (cargo clippy -D warnings & cargo test)" {
-        Push-Location "edge-agent"
-        try {
-            cargo clippy --all-targets -- -D warnings
-            if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
-            cargo test
-            if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-        } finally {
-            Pop-Location
+            Invoke-Step "Phase 1 Fuzz Testing (FuzzParseSPIFFEAndAttestation - 10s)" {
+                go test -fuzz=^FuzzParseSPIFFEAndAttestation$ -fuzztime=10s ./control-plane/pkg/attest
+                if ($LASTEXITCODE -ne 0) { throw "go fuzz test failed" }
+            }
+
+            Invoke-Step "Phase 1 Revocation Bloom & Exact Lookup Micro-Benchmark" {
+                go test -run=^$ -bench=BenchmarkBloomAndExactRevocationCheck -benchmem ./control-plane/pkg/revocation
+                if ($LASTEXITCODE -ne 0) { throw "revocation benchmark failed" }
+            }
         }
-    }
 
-    # 6. Web Console TypeScript & Production Bundle Gate
-    Invoke-Step "Web Operations Console Verification (tsc --noEmit & vite build)" {
-        Push-Location "web"
-        try {
-            npm run build
-            if ($LASTEXITCODE -ne 0) { throw "web npm run build failed" }
-        } finally {
-            Pop-Location
+        default {
+            Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
+                go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                go test -race -count=1 ./...; if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+            }
         }
     }
 

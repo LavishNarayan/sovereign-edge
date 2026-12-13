@@ -3,7 +3,7 @@ package sovereignv1_test
 import (
 	"testing"
 
-	sovereignv1 "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1"
+	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
 	"google.golang.org/protobuf/proto"
 )
 

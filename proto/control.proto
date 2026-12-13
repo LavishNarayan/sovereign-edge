@@ -5,7 +5,7 @@ package sovereign.v1;
 import "audit.proto";
 import "identity.proto";
 
-option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+option go_package = "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
 
 message RaftPeerInfo {
   string node_id = 1;

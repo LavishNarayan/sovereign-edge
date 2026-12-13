@@ -3,7 +3,7 @@ package merkle_test
 import (
 	"testing"
 
-	"github.com/sovereign-edge/sovereign-edge/audit-ledger/pkg/merkle"
+	"github.com/LavishNarayan/sovereign-edge/audit-ledger/pkg/merkle"
 )
 
 func TestRFC6962DomainSeparation(t *testing.T) {

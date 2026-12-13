@@ -4,7 +4,7 @@ package sovereign.v1;
 
 import "policy.proto";
 
-option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+option go_package = "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
 
 enum BackpressureLevel {
   BACKPRESSURE_LEVEL_UNSPECIFIED = 0;

@@ -903,7 +903,7 @@ const file_telemetry_proto_rawDesc = "" +
 	"\x16COMPRESSION_CODEC_ZSTD\x10\x012\xb3\x01\n" +
 	"\x17TelemetryIngressService\x12O\n" +
 	"\x0fStreamTelemetry\x12\x1c.sovereign.v1.TelemetryBatch\x1a\x1a.sovereign.v1.TelemetryAck(\x010\x01\x12G\n" +
-	"\vIngestBatch\x12\x1c.sovereign.v1.TelemetryBatch\x1a\x1a.sovereign.v1.TelemetryAckBPZNgithub.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
+	"\vIngestBatch\x12\x1c.sovereign.v1.TelemetryBatch\x1a\x1a.sovereign.v1.TelemetryAckBOZMgithub.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
 
 var (
 	file_telemetry_proto_rawDescOnce sync.Once

@@ -696,7 +696,7 @@ const file_control_proto_rawDesc = "" +
 	"\x03sth\x18\a \x01(\v2\x1c.sovereign.v1.SignedTreeHeadR\x03sth2\xf2\x01\n" +
 	"\x18ControlPlaneAdminService\x12g\n" +
 	"\x12GetClusterOverview\x12'.sovereign.v1.GetClusterOverviewRequest\x1a(.sovereign.v1.GetClusterOverviewResponse\x12m\n" +
-	"\x14TriggerChaosScenario\x12).sovereign.v1.TriggerChaosScenarioRequest\x1a*.sovereign.v1.TriggerChaosScenarioResponseBPZNgithub.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
+	"\x14TriggerChaosScenario\x12).sovereign.v1.TriggerChaosScenarioRequest\x1a*.sovereign.v1.TriggerChaosScenarioResponseBOZMgithub.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
 
 var (
 	file_control_proto_rawDescOnce sync.Once

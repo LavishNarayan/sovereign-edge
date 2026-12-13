@@ -3,7 +3,7 @@ package spine_test
 import (
 	"testing"
 
-	"github.com/sovereign-edge/sovereign-edge/telemetry-spine/pkg/spine"
+	"github.com/LavishNarayan/sovereign-edge/telemetry-spine/pkg/spine"
 )
 
 func TestRegionalSubjectFormatting(t *testing.T) {

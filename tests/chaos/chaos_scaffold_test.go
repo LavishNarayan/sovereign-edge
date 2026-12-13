@@ -3,8 +3,8 @@ package chaos_test
 import (
 	"testing"
 
-	"github.com/sovereign-edge/sovereign-edge/control-plane/pkg/region"
-	sovereignv1 "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/region"
+	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
 )
 
 func TestChaosSuiteScaffoldReady(t *testing.T) {

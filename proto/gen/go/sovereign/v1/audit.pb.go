@@ -834,7 +834,7 @@ const file_audit_proto_rawDesc = "" +
 	"\x10AppendAuditEntry\x12%.sovereign.v1.AppendAuditEntryRequest\x1a&.sovereign.v1.AppendAuditEntryResponse\x12d\n" +
 	"\x11GetSignedTreeHead\x12&.sovereign.v1.GetSignedTreeHeadRequest\x1a'.sovereign.v1.GetSignedTreeHeadResponse\x12d\n" +
 	"\x11GetInclusionProof\x12&.sovereign.v1.GetInclusionProofRequest\x1a'.sovereign.v1.GetInclusionProofResponse\x12j\n" +
-	"\x13GetConsistencyProof\x12(.sovereign.v1.GetConsistencyProofRequest\x1a).sovereign.v1.GetConsistencyProofResponseBPZNgithub.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
+	"\x13GetConsistencyProof\x12(.sovereign.v1.GetConsistencyProofRequest\x1a).sovereign.v1.GetConsistencyProofResponseBOZMgithub.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
 
 var (
 	file_audit_proto_rawDescOnce sync.Once

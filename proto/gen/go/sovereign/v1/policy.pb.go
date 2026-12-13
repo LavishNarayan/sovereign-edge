@@ -1033,7 +1033,7 @@ const file_policy_proto_rawDesc = "" +
 	"\x13PublishPolicyBundle\x12(.sovereign.v1.PublishPolicyBundleRequest\x1a).sovereign.v1.PublishPolicyBundleResponse\x12[\n" +
 	"\x0eEvaluatePolicy\x12#.sovereign.v1.EvaluatePolicyRequest\x1a$.sovereign.v1.EvaluatePolicyResponse\x12]\n" +
 	"\x13StreamPolicyBundles\x12(.sovereign.v1.StreamPolicyBundlesRequest\x1a\x1a.sovereign.v1.PolicyBundle0\x01\x12^\n" +
-	"\x0fShredTenantKeys\x12$.sovereign.v1.ShredTenantKeysRequest\x1a%.sovereign.v1.ShredTenantKeysResponseBPZNgithub.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
+	"\x0fShredTenantKeys\x12$.sovereign.v1.ShredTenantKeysRequest\x1a%.sovereign.v1.ShredTenantKeysResponseBOZMgithub.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1b\x06proto3"
 
 var (
 	file_policy_proto_rawDescOnce sync.Once

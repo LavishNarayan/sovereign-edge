@@ -4,7 +4,7 @@ import (
 	"crypto/tls"
 	"testing"
 
-	"github.com/sovereign-edge/sovereign-edge/gateway/pkg/boundary"
+	"github.com/LavishNarayan/sovereign-edge/gateway/pkg/boundary"
 )
 
 func TestBoundaryConfigEnforcesTLS13AndValidRegion(t *testing.T) {

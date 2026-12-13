@@ -4,7 +4,7 @@ package spine
 import (
 	"fmt"
 
-	"github.com/sovereign-edge/sovereign-edge/control-plane/pkg/region"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/region"
 )
 
 // RegionalSubject formats the strictly isolated JetStream subject for a region and classification.

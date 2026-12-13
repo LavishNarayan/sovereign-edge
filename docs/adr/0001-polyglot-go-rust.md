@@ -11,7 +11,7 @@ Sovereign Edge operates across two fundamentally different execution environment
 
 ## Decision
 We adopt a strict polyglot split connected solely via strongly typed `proto3` gRPC contracts over TLS 1.3 mTLS:
-- **Go (1.23+ unified root module `github.com/sovereign-edge/sovereign-edge`)** for `control-plane/`, `gateway/`, `audit-ledger/`, `telemetry-spine/`, and `tests/chaos/`. Using a unified root `go.mod` allows atomic `go test -race ./...` verification across all Go planes and eliminates local `replace` drift in multi-stage Docker builds.
+- **Go (1.23+ unified root module `github.com/LavishNarayan/sovereign-edge`)** for `control-plane/`, `gateway/`, `audit-ledger/`, `telemetry-spine/`, and `tests/chaos/`. Using a unified root `go.mod` allows atomic `go test -race ./...` verification across all Go planes and eliminates local `replace` drift in multi-stage Docker builds.
 - **Rust (stable, `#![forbid(unsafe_code)]` in core crates)** with `tokio`, `tonic`, and `rustls` for `edge-agent/`, guaranteeing deterministic memory bounds, zero GC pauses during WAL compaction/DLP scanning, and compile-time thread safety.
 - **TypeScript + React + Vite + Tailwind** for `web/`, decoupling operator visualization and chaos triggers over REST + Server-Sent Events (SSE).
 

@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package sovereign.v1;
 
-option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+option go_package = "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
 
 enum AuditEventType {
   AUDIT_EVENT_TYPE_UNSPECIFIED = 0;
