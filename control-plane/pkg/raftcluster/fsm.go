@@ -4,6 +4,8 @@
 package raftcluster
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +13,12 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/kms"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/policy"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/revocation"
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
 	"github.com/hashicorp/raft"
+	"google.golang.org/protobuf/proto"
 )
 
 // CommandType enumerates deterministic state transitions replicated through the Raft log.
@@ -26,6 +31,7 @@ const (
 	CmdRevokeBatch         CommandType = "REVOKE_BATCH"
 	CmdQuarantineNode      CommandType = "QUARANTINE_NODE"
 	CmdSetPolicyVersion    CommandType = "SET_POLICY_VERSION"
+	CmdShredTenantKeys     CommandType = "SHRED_TENANT_KEYS"
 )
 
 var (
@@ -51,6 +57,7 @@ type Command struct {
 	RevokeTargets   []RevokeTargetData       `json:"revoke_targets,omitempty"`
 	Quarantine      *QuarantineNodeData      `json:"quarantine,omitempty"`
 	PolicyMeta      *PolicyMetaData          `json:"policy_meta,omitempty"`
+	ShredTombstone  *kms.ShredTombstone      `json:"shred_tombstone,omitempty"`
 }
 
 // ChallengeRecord stores a pending or consumed single-use Ed25519 attestation challenge.
@@ -106,11 +113,12 @@ type QuarantineNodeData struct {
 	DetectedByGatewayID string `json:"detected_by_gateway_id"`
 }
 
-// PolicyMetaData records monotonic policy version transitions in Raft consensus state.
+// PolicyMetaData records monotonic policy version transitions and signed bundle bytes in Raft consensus state.
 type PolicyMetaData struct {
-	Version   uint64 `json:"version"`
-	BundleID  string `json:"bundle_id"`
-	DigestHex string `json:"digest_hex"`
+	Version          uint64 `json:"version"`
+	BundleID         string `json:"bundle_id"`
+	DigestHex        string `json:"digest_hex"`
+	BundleProtoBytes []byte `json:"bundle_proto_bytes,omitempty"`
 }
 
 // NodeRecord stores replicated workload trust state.
@@ -159,30 +167,37 @@ type ApplyResult struct {
 }
 
 type fsmSnapshotState struct {
-	Nodes           map[string]*NodeRecord      `json:"nodes"`
-	Challenges      map[string]*ChallengeRecord `json:"challenges"`
-	ConsumedNonces  map[string]int64            `json:"consumed_nonces"`
-	RevokedSerials  map[string]uint64           `json:"revoked_serials"`
-	RevocationEpoch uint64                      `json:"revocation_epoch"`
-	Revocations     []RevocationRecord          `json:"revocations"`
-	PolicyVersion   uint64                      `json:"policy_version"`
-	PolicyBundleID  string                      `json:"policy_bundle_id"`
-	PolicyDigestHex string                      `json:"policy_digest_hex"`
+	Nodes                   map[string]*NodeRecord       `json:"nodes"`
+	Challenges              map[string]*ChallengeRecord  `json:"challenges"`
+	ConsumedNonces          map[string]int64             `json:"consumed_nonces"`
+	RevokedSerials          map[string]uint64            `json:"revoked_serials"`
+	RevocationEpoch         uint64                       `json:"revocation_epoch"`
+	Revocations             []RevocationRecord           `json:"revocations"`
+	PolicyVersion           uint64                       `json:"policy_version"`
+	PolicyBundleID          string                       `json:"policy_bundle_id"`
+	PolicyDigestHex         string                       `json:"policy_digest_hex"`
+	ActivePolicyBundleBytes []byte                       `json:"active_policy_bundle_bytes,omitempty"`
+	ShreddedTenants         map[string]kms.ShredTombstone `json:"shredded_tenants,omitempty"`
 }
 
 // FSM implements raft.FSM over sovereign control-plane state.
 type FSM struct {
-	mu              sync.RWMutex
-	nodes           map[string]*NodeRecord
-	challenges      map[string]*ChallengeRecord
-	consumedNonces  map[string]int64
-	revokedSerials  map[string]uint64
-	revocationEpoch uint64
-	revocations     []RevocationRecord
-	policyVersion   uint64
-	policyBundleID  string
-	policyDigestHex string
-	revocationHub   *revocation.Hub
+	mu                      sync.RWMutex
+	nodes                   map[string]*NodeRecord
+	challenges              map[string]*ChallengeRecord
+	consumedNonces          map[string]int64
+	revokedSerials          map[string]uint64
+	revocationEpoch         uint64
+	revocations             []RevocationRecord
+	policyVersion           uint64
+	policyBundleID          string
+	policyDigestHex         string
+	activePolicyBundleBytes []byte
+	shreddedTenants         map[string]kms.ShredTombstone
+	revocationHub           *revocation.Hub
+	policyHub               *policy.Hub
+	onPolicyBundle          func(*sovereignv1.PolicyBundle)
+	onTenantShred           func(kms.ShredTombstone)
 }
 
 // NewFSM constructs a clean Control Plane Raft FSM wired to a live Revocation Hub.
@@ -191,12 +206,32 @@ func NewFSM(hub *revocation.Hub) *FSM {
 		hub = revocation.NewHub()
 	}
 	return &FSM{
-		nodes:          make(map[string]*NodeRecord),
-		challenges:     make(map[string]*ChallengeRecord),
-		consumedNonces: make(map[string]int64),
-		revokedSerials: make(map[string]uint64),
-		revocationHub:  hub,
+		nodes:           make(map[string]*NodeRecord),
+		challenges:      make(map[string]*ChallengeRecord),
+		consumedNonces:  make(map[string]int64),
+		revokedSerials:  make(map[string]uint64),
+		shreddedTenants: make(map[string]kms.ShredTombstone),
+		revocationHub:   hub,
+		policyHub:       policy.NewHub(),
 	}
+}
+
+// SetPolicyHub attaches a shared PolicyHub to receive committed policy bundle broadcasts.
+func (f *FSM) SetPolicyHub(pHub *policy.Hub) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if pHub != nil {
+		f.policyHub = pHub
+	}
+}
+
+// SetReplicationHooks registers deterministic callbacks invoked whenever a policy bundle
+// or tenant crypto-shredding tombstone commits on this replica (leader or follower).
+func (f *FSM) SetReplicationHooks(onPolicy func(*sovereignv1.PolicyBundle), onShred func(kms.ShredTombstone)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onPolicyBundle = onPolicy
+	f.onTenantShred = onShred
 }
 
 // Apply deterministically applies a committed Raft log entry across every cluster replica.
@@ -222,6 +257,8 @@ func (f *FSM) Apply(logEntry *raft.Log) any {
 		return f.applyQuarantineNode(&cmd)
 	case CmdSetPolicyVersion:
 		return f.applySetPolicyVersion(&cmd)
+	case CmdShredTenantKeys:
+		return f.applyShredTenantKeys(&cmd)
 	default:
 		return &ApplyResult{Err: fmt.Errorf("unknown raft command type %q", cmd.Type)}
 	}
@@ -260,8 +297,15 @@ func (f *FSM) applyCompleteAttestation(cmd *Command) *ApplyResult {
 	if att == nil {
 		return &ApplyResult{Err: errors.New("nil attestation data")}
 	}
-	// Check global consumed nonce table FIRST so replayed nonces always report ErrNonceReplayed
+	// Check global consumed nonce table FIRST so replayed nonces always report ErrNonceReplayed.
+	// Note (Raft Section 6.3 indeterminate-commit safety): if the exact same server-minted
+	// 128-bit CSPRNG CertSerialHex was already committed under this nonce during a mid-commit
+	// leadership transition, treat the duplicate apply of that identical log entry idempotently;
+	// any external client replay generates a distinct 128-bit CertSerialHex and is rejected.
 	if _, used := f.consumedNonces[att.NonceHex]; used {
+		if existing, ok := f.nodes[att.NodeID]; ok && att.CertSerialHex != "" && existing.CertSerialHex == att.CertSerialHex {
+			return &ApplyResult{RevocationEpoch: f.revocationEpoch}
+		}
 		return &ApplyResult{Err: ErrNonceReplayed}
 	}
 	ch, ok := f.challenges[att.ChallengeID]
@@ -481,10 +525,53 @@ func (f *FSM) applySetPolicyVersion(cmd *Command) *ApplyResult {
 	if pm.Version <= f.policyVersion {
 		return &ApplyResult{Err: fmt.Errorf("%w: %d <= %d", ErrPolicyRegression, pm.Version, f.policyVersion)}
 	}
+	var parsedBundle *sovereignv1.PolicyBundle
+	if len(pm.BundleProtoBytes) > 0 {
+		var b sovereignv1.PolicyBundle
+		if err := proto.Unmarshal(pm.BundleProtoBytes, &b); err != nil {
+			return &ApplyResult{Err: fmt.Errorf("unmarshal replicated policy bundle: %w", err)}
+		}
+		parsedBundle = &b
+		if pm.DigestHex == "" && len(b.Sha256Digest) > 0 {
+			pm.DigestHex = hex.EncodeToString(b.Sha256Digest)
+		}
+		if pm.BundleID == "" {
+			pm.BundleID = b.BundleId
+		}
+	}
 	f.policyVersion = pm.Version
 	f.policyBundleID = pm.BundleID
 	f.policyDigestHex = pm.DigestHex
+	f.activePolicyBundleBytes = bytes.Clone(pm.BundleProtoBytes)
+
+	if parsedBundle != nil {
+		if f.policyHub != nil {
+			f.policyHub.Publish(parsedBundle)
+		}
+		if f.onPolicyBundle != nil {
+			f.onPolicyBundle(parsedBundle)
+		}
+	}
 	return &ApplyResult{PolicyVersion: f.policyVersion}
+}
+
+func (f *FSM) applyShredTenantKeys(cmd *Command) *ApplyResult {
+	tomb := cmd.ShredTombstone
+	if tomb == nil || tomb.Region == "" || tomb.TenantID == "" {
+		return &ApplyResult{Err: errors.New("invalid shred tombstone command")}
+	}
+	key := tomb.Region + ":" + tomb.TenantID
+	if existing, already := f.shreddedTenants[key]; already {
+		if f.onTenantShred != nil {
+			f.onTenantShred(existing)
+		}
+		return &ApplyResult{RevocationEpoch: f.revocationEpoch}
+	}
+	f.shreddedTenants[key] = *tomb
+	if f.onTenantShred != nil {
+		f.onTenantShred(*tomb)
+	}
+	return &ApplyResult{RevocationEpoch: f.revocationEpoch}
 }
 
 // Snapshot creates a point-in-time deep copy of FSM state for Raft log compaction.
@@ -499,9 +586,14 @@ func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 		RevokedSerials:  make(map[string]uint64, len(f.revokedSerials)),
 		RevocationEpoch: f.revocationEpoch,
 		Revocations:     make([]RevocationRecord, len(f.revocations)),
-		PolicyVersion:   f.policyVersion,
-		PolicyBundleID:  f.policyBundleID,
-		PolicyDigestHex: f.policyDigestHex,
+		PolicyVersion:           f.policyVersion,
+		PolicyBundleID:          f.policyBundleID,
+		PolicyDigestHex:         f.policyDigestHex,
+		ActivePolicyBundleBytes: bytes.Clone(f.activePolicyBundleBytes),
+		ShreddedTenants:         make(map[string]kms.ShredTombstone, len(f.shreddedTenants)),
+	}
+	for k, v := range f.shreddedTenants {
+		snap.ShreddedTenants[k] = v
 	}
 	for k, v := range f.nodes {
 		copied := *v
@@ -548,6 +640,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	if snap.RevokedSerials == nil {
 		snap.RevokedSerials = make(map[string]uint64)
 	}
+	if snap.ShreddedTenants == nil {
+		snap.ShreddedTenants = make(map[string]kms.ShredTombstone)
+	}
 	f.nodes = snap.Nodes
 	f.challenges = snap.Challenges
 	f.consumedNonces = snap.ConsumedNonces
@@ -557,6 +652,23 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	f.policyVersion = snap.PolicyVersion
 	f.policyBundleID = snap.PolicyBundleID
 	f.policyDigestHex = snap.PolicyDigestHex
+	f.activePolicyBundleBytes = bytes.Clone(snap.ActivePolicyBundleBytes)
+	f.shreddedTenants = snap.ShreddedTenants
+
+	var restoredBundle *sovereignv1.PolicyBundle
+	if len(f.activePolicyBundleBytes) > 0 {
+		var b sovereignv1.PolicyBundle
+		if err := proto.Unmarshal(f.activePolicyBundleBytes, &b); err == nil {
+			restoredBundle = &b
+		}
+	}
+	shredList := make([]kms.ShredTombstone, 0, len(f.shreddedTenants))
+	for _, st := range f.shreddedTenants {
+		shredList = append(shredList, st)
+	}
+	pHub := f.policyHub
+	onPol := f.onPolicyBundle
+	onShred := f.onTenantShred
 
 	protoEntries := make([]*sovereignv1.RevocationEntry, 0, len(f.revocations))
 	for _, r := range f.revocations {
@@ -566,6 +678,19 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	f.mu.Unlock()
 
 	f.revocationHub.RestoreFromSnapshot(latestEpoch, protoEntries)
+	if restoredBundle != nil {
+		if pHub != nil {
+			pHub.Publish(restoredBundle)
+		}
+		if onPol != nil {
+			onPol(restoredBundle)
+		}
+	}
+	if onShred != nil {
+		for _, st := range shredList {
+			onShred(st)
+		}
+	}
 	return nil
 }
 
@@ -603,6 +728,21 @@ func (f *FSM) IsNonceConsumed(nonceHex string) bool {
 	defer f.mu.RUnlock()
 	_, ok := f.consumedNonces[nonceHex]
 	return ok
+}
+
+// PolicyVersion returns the highest committed policy version in Raft state.
+func (f *FSM) PolicyVersion() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.policyVersion
+}
+
+// IsTenantShredded reports whether (reg, tenantID) has a committed crypto-shredding tombstone in Raft state.
+func (f *FSM) IsTenantShredded(reg, tenantID string) (bool, kms.ShredTombstone) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	t, ok := f.shreddedTenants[reg+":"+tenantID]
+	return ok, t
 }
 
 type byteSnapshot struct {

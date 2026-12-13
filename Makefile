@@ -33,7 +33,12 @@ verify-phase1:
 	CGO_ENABLED=$(CGO_ENABLED) go test -run=^$$ -bench=BenchmarkBloomAndExactRevocationCheck -benchmem ./control-plane/pkg/revocation
 	@echo "[PASS] verify-phase1 completed cleanly."
 
-verify-phase2: test-go
+verify-phase2:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -v -count=1 -run=^TestConcurrentPolicyLatencyPercentiles120k$$ -bench=^BenchmarkPolicyEvaluateConcurrent$$ -benchmem ./control-plane/pkg/policy
+	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzPolicyBundleAndEvaluate$$ -fuzztime=10s ./control-plane/pkg/policy
 	@echo "[PASS] verify-phase2 completed cleanly."
 
 verify-phase3: test-go

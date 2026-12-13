@@ -147,6 +147,30 @@ try {
             }
         }
 
+        "phase2" {
+            Invoke-Step "Go Vet & Build Verification" {
+                go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+            }
+
+            Invoke-Step "Phase 2 Race-Detector Suite (Signed Policy Bundles, GDPR/DPDP/RBI/FedRAMP Matrix, Regional KMS, RewrapDEK, Crypto-Shredding)" {
+                go test -race -count=1 ./...
+                if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+                go test -race -v -count=1 ./control-plane/pkg/policy ./control-plane/pkg/kms
+                if ($LASTEXITCODE -ne 0) { throw "phase2 verbose check failed" }
+            }
+
+            Invoke-Step "Phase 2 Concurrent Policy Latency Benchmark (120,000+ Evaluations p50/p95/p99 & Zero-Alloc Check)" {
+                go test -v -count=1 -run=^TestConcurrentPolicyLatencyPercentiles120k$ -bench=^BenchmarkPolicyEvaluateConcurrent$ -benchmem ./control-plane/pkg/policy
+                if ($LASTEXITCODE -ne 0) { throw "policy latency benchmark failed" }
+            }
+
+            Invoke-Step "Phase 2 Fuzz Testing (FuzzPolicyBundleAndEvaluate - 10s)" {
+                go test -fuzz=^FuzzPolicyBundleAndEvaluate$ -fuzztime=10s ./control-plane/pkg/policy
+                if ($LASTEXITCODE -ne 0) { throw "policy fuzz test failed" }
+            }
+        }
+
         default {
             Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
                 go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }

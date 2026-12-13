@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/attest"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/kms"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/pki"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/policy"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/raftcluster"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/region"
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
@@ -26,6 +28,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -38,20 +41,26 @@ const (
 type Config struct {
 	RaftNode          *raftcluster.Node
 	PKI               *pki.Authority
-	ListenAddr        string // e.g., "127.0.0.1:0"
+	PolicySigner      *policy.Signer              // Shared across cluster replicas; auto-generated if nil
+	RegionalKMS       map[string]*kms.RegionalKMS // Isolated per-region KMS instances keyed by region
+	ListenAddr        string                      // e.g., "127.0.0.1:0"
 	ChallengeTTL      time.Duration
 	LeafCertTTL       time.Duration
 	ForwardToLeader   bool // When true, followers transparently forward mutating RPCs to the Raft leader
 	Clock             func() time.Time
 }
 
-// ControlPlaneServer serves IdentityService and ControlPlaneAdminService over gRPC.
+// ControlPlaneServer serves IdentityService, PolicyService, and ControlPlaneAdminService over gRPC.
 type ControlPlaneServer struct {
 	sovereignv1.UnimplementedIdentityServiceServer
+	sovereignv1.UnimplementedPolicyServiceServer
 	sovereignv1.UnimplementedControlPlaneAdminServiceServer
 
 	raftNode        *raftcluster.Node
 	pki             *pki.Authority
+	policySigner    *policy.Signer
+	policyEngine    *policy.Engine
+	regionalKMS     map[string]*kms.RegionalKMS
 	challengeTTL    time.Duration
 	leafCertTTL     time.Duration
 	forwardToLeader atomic.Bool
@@ -90,6 +99,29 @@ func New(cfg Config) (*ControlPlaneServer, error) {
 	if clockFn == nil {
 		clockFn = func() time.Time { return time.Now().UTC() }
 	}
+	polSigner := cfg.PolicySigner
+	if polSigner == nil {
+		var err error
+		polSigner, err = policy.NewSigner()
+		if err != nil {
+			return nil, fmt.Errorf("init policy signer: %w", err)
+		}
+	}
+	polEngine, err := policy.NewEngine(polSigner.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("init policy engine: %w", err)
+	}
+
+	kmsMap := make(map[string]*kms.RegionalKMS, len(cfg.RegionalKMS))
+	for reg, inst := range cfg.RegionalKMS {
+		if inst == nil {
+			continue
+		}
+		if inst.Region() != reg {
+			return nil, fmt.Errorf("regional KMS boundary mismatch: key %q != instance region %q", reg, inst.Region())
+		}
+		kmsMap[reg] = inst
+	}
 
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -99,8 +131,11 @@ func New(cfg Config) (*ControlPlaneServer, error) {
 
 	grpcSrv := grpc.NewServer()
 	s := &ControlPlaneServer{
-		raftNode:        cfg.RaftNode,
-		pki:             cfg.PKI,
+		raftNode:     cfg.RaftNode,
+		pki:          cfg.PKI,
+		policySigner: polSigner,
+		policyEngine: polEngine,
+		regionalKMS:  kmsMap,
 		challengeTTL: chalTTL,
 		leafCertTTL:  leafTTL,
 		clock:        clockFn,
@@ -110,7 +145,20 @@ func New(cfg Config) (*ControlPlaneServer, error) {
 	}
 	s.forwardToLeader.Store(cfg.ForwardToLeader)
 
+	// Synchronize local PolicyEngine and RegionalKMS whenever Raft replicates bundles or shred tombstones
+	cfg.RaftNode.FSM().SetReplicationHooks(
+		func(b *sovereignv1.PolicyBundle) {
+			_ = s.policyEngine.VerifyAndReload(b)
+		},
+		func(tomb kms.ShredTombstone) {
+			if inst, ok := s.regionalKMS[tomb.Region]; ok {
+				inst.ApplyReplicatedTombstone(tomb)
+			}
+		},
+	)
+
 	sovereignv1.RegisterIdentityServiceServer(grpcSrv, s)
+	sovereignv1.RegisterPolicyServiceServer(grpcSrv, s)
 	sovereignv1.RegisterControlPlaneAdminServiceServer(grpcSrv, s)
 
 	go func() {
@@ -254,6 +302,11 @@ func (s *ControlPlaneServer) AttestNode(ctx context.Context, req *sovereignv1.At
 	res, err := s.raftNode.ApplyCommand(cmd)
 	if err != nil {
 		if isRaftLeadershipErr(err) {
+			if existing, ok := s.raftNode.FSM().GetNode(req.GetNodeId()); ok && existing.CertSerialHex == bundle.SerialHex {
+				return &sovereignv1.AttestNodeResponse{
+					Identity: toProtoIssuedIdentity(bundle, s.raftNode.RevocationHub().LatestEpoch()),
+				}, nil
+			}
 			if leaderClient, fErr := s.resolveLeaderIdentityClient(ctx); fErr == nil {
 				return leaderClient.AttestNode(s.withForwardHeader(ctx), req)
 			}
@@ -603,7 +656,167 @@ func (s *ControlPlaneServer) GetClusterOverview(ctx context.Context, _ *sovereig
 	}, nil
 }
 
+// PolicyEngine exposes this node's local lock-free policy evaluator synchronized via Raft.
+func (s *ControlPlaneServer) PolicyEngine() *policy.Engine {
+	return s.policyEngine
+}
+
+// PublishPolicyBundle compiles, canonically hashes, Ed25519-signs, and replicates a new monotonic
+// PolicyBundle across the 3-node Raft cluster, triggering atomic hot-reload on all replicas.
+func (s *ControlPlaneServer) PublishPolicyBundle(ctx context.Context, req *sovereignv1.PublishPolicyBundleRequest) (*sovereignv1.PublishPolicyBundleResponse, error) {
+	if req == nil || len(req.GetRules()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "policy bundle must contain at least one rule")
+	}
+
+	if !s.raftNode.IsLeader() {
+		leaderClient, err := s.resolveLeaderPolicyClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return leaderClient.PublishPolicyBundle(s.withForwardHeader(ctx), req)
+	}
+
+	nextVersion := s.raftNode.FSM().PolicyVersion() + 1
+	nowNs := s.clock().UnixNano()
+	bundleID := fmt.Sprintf("bundle-v%d", nextVersion)
+
+	bundle, err := s.policySigner.BuildAndSignBundle(nextVersion, bundleID, nowNs, req.GetRules())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "sign policy bundle: %v", err)
+	}
+	if _, err := policy.CompileBundle(bundle); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "compile policy bundle: %v", err)
+	}
+	rawBundle, err := proto.Marshal(bundle)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "marshal policy bundle: %v", err)
+	}
+
+	cmd := raftcluster.Command{
+		Type:            raftcluster.CmdSetPolicyVersion,
+		AppliedAtUnixMs: nowNs / 1_000_000,
+		PolicyMeta: &raftcluster.PolicyMetaData{
+			Version:          nextVersion,
+			BundleID:         bundleID,
+			DigestHex:        hex.EncodeToString(bundle.GetSha256Digest()),
+			BundleProtoBytes: rawBundle,
+		},
+	}
+
+	if _, err := s.raftNode.ApplyCommand(cmd); err != nil {
+		if isRaftLeadershipErr(err) {
+			if leaderClient, fErr := s.resolveLeaderPolicyClient(ctx); fErr == nil {
+				return leaderClient.PublishPolicyBundle(s.withForwardHeader(ctx), req)
+			}
+		}
+		return nil, mapDomainError(err)
+	}
+
+	return &sovereignv1.PublishPolicyBundleResponse{
+		Bundle: bundle,
+	}, nil
+}
+
+// EvaluatePolicy runs lock-free sub-millisecond evaluation against the replica's active compiled policy.
+func (s *ControlPlaneServer) EvaluatePolicy(_ context.Context, req *sovereignv1.EvaluatePolicyRequest) (*sovereignv1.EvaluatePolicyResponse, error) {
+	return s.policyEngine.EvaluateProto(req), nil
+}
+
+// StreamPolicyBundles streams signed immutable PolicyBundles to regional gateways in real time.
+func (s *ControlPlaneServer) StreamPolicyBundles(req *sovereignv1.StreamPolicyBundlesRequest, stream grpc.ServerStreamingServer[sovereignv1.PolicyBundle]) error {
+	sub, cancel := s.raftNode.PolicyHub().Subscribe(req.GetKnownVersion())
+	defer cancel()
+
+	ctx := stream.Context()
+	for {
+		bundle, err := sub.Next(ctx)
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return status.Errorf(codes.Canceled, "policy stream ended: %v", err)
+		}
+		if err := stream.Send(bundle); err != nil {
+			return err
+		}
+	}
+}
+
+// ShredTenantKeys destroys a tenant's regional encryption keys via clear() zeroization and commits
+// an immutable crypto-shredding tombstone across the 3-node Raft cluster.
+func (s *ControlPlaneServer) ShredTenantKeys(ctx context.Context, req *sovereignv1.ShredTenantKeysRequest) (*sovereignv1.ShredTenantKeysResponse, error) {
+	if !region.IsValid(req.GetRegion()) {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid sovereign region %q", req.GetRegion())
+	}
+	if req.GetTenantId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
+	}
+
+	if !s.raftNode.IsLeader() {
+		leaderClient, err := s.resolveLeaderPolicyClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return leaderClient.ShredTenantKeys(s.withForwardHeader(ctx), req)
+	}
+
+	now := s.clock()
+	var tomb kms.ShredTombstone
+	if inst, ok := s.regionalKMS[req.GetRegion()]; ok {
+		var err error
+		tomb, err = inst.ShredTenant(req.GetTenantId(), req.GetReason(), req.GetRequestedBy(), now)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "regional KMS shred failed: %v", err)
+		}
+	} else {
+		tmpKMS, err := kms.NewRegionalKMS(kms.Config{Region: req.GetRegion()})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "construct tombstone context: %v", err)
+		}
+		tomb, _ = tmpKMS.ShredTenant(req.GetTenantId(), req.GetReason(), req.GetRequestedBy(), now)
+		tmpKMS.Close()
+	}
+
+	cmd := raftcluster.Command{
+		Type:            raftcluster.CmdShredTenantKeys,
+		AppliedAtUnixMs: now.UnixMilli(),
+		ShredTombstone:  &tomb,
+	}
+
+	if _, err := s.raftNode.ApplyCommand(cmd); err != nil {
+		if isRaftLeadershipErr(err) {
+			if leaderClient, fErr := s.resolveLeaderPolicyClient(ctx); fErr == nil {
+				return leaderClient.ShredTenantKeys(s.withForwardHeader(ctx), req)
+			}
+		}
+		return nil, mapDomainError(err)
+	}
+
+	return &sovereignv1.ShredTenantKeysResponse{
+		Shredded:          true,
+		DestroyedDekCount: tomb.DestroyedDEKCount,
+		ShreddedAtUnixMs:  tomb.ShreddedAtUnixMs,
+		TombstoneHashHex:  tomb.TombstoneHashHex,
+	}, nil
+}
+
 func (s *ControlPlaneServer) resolveLeaderIdentityClient(ctx context.Context) (sovereignv1.IdentityServiceClient, error) {
+	conn, err := s.resolveLeaderConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return sovereignv1.NewIdentityServiceClient(conn), nil
+}
+
+func (s *ControlPlaneServer) resolveLeaderPolicyClient(ctx context.Context) (sovereignv1.PolicyServiceClient, error) {
+	conn, err := s.resolveLeaderConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return sovereignv1.NewPolicyServiceClient(conn), nil
+}
+
+func (s *ControlPlaneServer) resolveLeaderConn(ctx context.Context) (*grpc.ClientConn, error) {
 	leaderID, _, leaderGRPC := s.raftNode.LeaderInfo()
 	if leaderID != "" || leaderGRPC != "" {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(
@@ -641,7 +854,7 @@ func (s *ControlPlaneServer) resolveLeaderIdentityClient(ctx context.Context) (s
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "dial raft leader %s (%s): %v", leaderID, leaderGRPC, err)
 	}
-	return sovereignv1.NewIdentityServiceClient(conn), nil
+	return conn, nil
 }
 
 func (s *ControlPlaneServer) getOrDialPeer(peerID, addr string) (*grpc.ClientConn, error) {
@@ -695,6 +908,8 @@ func mapDomainError(err error) error {
 		errors.Is(err, raftcluster.ErrNodeQuarantined),
 		errors.Is(err, raftcluster.ErrNodeRevoked):
 		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, raftcluster.ErrPolicyRegression):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case isRaftLeadershipErr(err):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	default:

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/policy"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/revocation"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
@@ -46,6 +47,7 @@ type Node struct {
 	raft        *raft.Raft
 	fsm         *FSM
 	hub         *revocation.Hub
+	policyHub   *policy.Hub
 	boltStore   *raftboltdb.BoltStore
 	transport   *raft.NetworkTransport
 	streamLayer *tcpStreamLayer
@@ -91,9 +93,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	raftCfg.Logger = logger
 
 	if cfg.FastTestTimeouts {
-		raftCfg.HeartbeatTimeout = 75 * time.Millisecond
-		raftCfg.ElectionTimeout = 75 * time.Millisecond
-		raftCfg.LeaderLeaseTimeout = 35 * time.Millisecond
+		raftCfg.HeartbeatTimeout = 160 * time.Millisecond
+		raftCfg.ElectionTimeout = 160 * time.Millisecond
+		raftCfg.LeaderLeaseTimeout = 80 * time.Millisecond
 		raftCfg.CommitTimeout = 10 * time.Millisecond
 	}
 	if cfg.SnapshotInterval > 0 {
@@ -123,7 +125,9 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 
 	hub := revocation.NewHub()
+	pHub := policy.NewHub()
 	fsm := NewFSM(hub)
+	fsm.SetPolicyHub(pHub)
 
 	r, err := raft.NewRaft(raftCfg, fsm, boltStore, boltStore, snapStore, transport)
 	if err != nil {
@@ -139,6 +143,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		raft:        r,
 		fsm:         fsm,
 		hub:         hub,
+		policyHub:   pHub,
 		boltStore:   boltStore,
 		transport:   transport,
 		streamLayer: sl,
@@ -210,6 +215,9 @@ func (n *Node) FSM() *FSM { return n.fsm }
 
 // RevocationHub returns the node's real-time revocation hub updated on every Raft log apply.
 func (n *Node) RevocationHub() *revocation.Hub { return n.hub }
+
+// PolicyHub returns the node's real-time policy bundle hub updated on every Raft policy commit.
+func (n *Node) PolicyHub() *policy.Hub { return n.policyHub }
 
 // Raft exposes the underlying hashicorp/raft engine for metrics, snapshots, and leadership checks.
 func (n *Node) Raft() *raft.Raft { return n.raft }
@@ -320,6 +328,9 @@ func (n *Node) Close() error {
 		var errs []error
 		if n.hub != nil {
 			n.hub.Close()
+		}
+		if n.policyHub != nil {
+			n.policyHub.Close()
 		}
 		if n.raft != nil {
 			if err := n.raft.Shutdown().Error(); err != nil {
