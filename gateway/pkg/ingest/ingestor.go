@@ -18,6 +18,7 @@ import (
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -148,6 +149,13 @@ func (ing *Ingestor) StreamTelemetry(stream grpc.BidiStreamingServer[sovereignv1
 	// Re-check revocation/quarantine AFTER session registration so any concurrent delta either
 	// severed sessCtx or is caught right here!
 	if err := ing.checkIdentityActive(peerID); err != nil {
+		return err
+	}
+
+	// Flush HTTP/2 response HEADERS immediately upon successful mTLS + Geo-Claim handshake
+	// so bidirectional gRPC clients (including Rust Tonic make-before-break cutovers) confirm
+	// stream readiness without waiting for the first batch ACK.
+	if err := stream.SendHeader(metadata.MD{}); err != nil {
 		return err
 	}
 

@@ -50,7 +50,13 @@ verify-phase3:
 	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzGatewayGeoClaimAndZstdFrame$$ -fuzztime=10s ./gateway/pkg/ingest
 	@echo "[PASS] verify-phase3 completed cleanly."
 
-verify-phase4: test-rust
+verify-phase4:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./cmd/sovereign-devstack
+	cd edge-agent && cargo clippy --all-targets -- -D warnings
+	cd edge-agent && cargo run --quiet -- --self-check --region eu-central --node-id eu-edge-01
+	cd edge-agent && cargo test -- --nocapture
+	rm -f sovereign-devstack sovereign-devstack.exe
 	@echo "[PASS] verify-phase4 completed cleanly."
 
 verify-phase5: test-go

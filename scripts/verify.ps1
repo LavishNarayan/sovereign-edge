@@ -194,6 +194,47 @@ try {
             }
         }
 
+        "phase4" {
+            $devstackBin = Join-Path $env:TEMP "sovereign-devstack-phase4.exe"
+            Invoke-Step "Building Go Control Plane + TLS 1.3 Boundary Gateway Polyglot Harness" {
+                go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                go build -o $devstackBin ./cmd/sovereign-devstack
+                if ($LASTEXITCODE -ne 0) { throw "go build sovereign-devstack failed" }
+                $env:SOVEREIGN_DEVSTACK_BIN = $devstackBin
+            }
+
+            Invoke-Step "Rust Edge Agent Lint Gate (cargo clippy --all-targets -- -D warnings)" {
+                Push-Location "edge-agent"
+                try {
+                    cargo clippy --all-targets -- -D warnings
+                    if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+                } finally {
+                    Pop-Location
+                }
+            }
+
+            Invoke-Step "Rust Edge Agent CLI Self-Check (--self-check)" {
+                Push-Location "edge-agent"
+                try {
+                    cargo run --quiet -- --self-check --region eu-central --node-id eu-edge-01
+                    if ($LASTEXITCODE -ne 0) { throw "edge-agent --self-check failed" }
+                } finally {
+                    Pop-Location
+                }
+            }
+
+            Invoke-Step "Phase 4 Rust Unit, WAL Crash-Recovery, DLP Throughput, AIMD & Live Polyglot Go<->Rust E2E Suite" {
+                Push-Location "edge-agent"
+                try {
+                    cargo test -- --nocapture
+                    if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+                } finally {
+                    Pop-Location
+                    Remove-Item -Force $devstackBin -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
         default {
             Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
                 go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }

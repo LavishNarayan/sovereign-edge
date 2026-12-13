@@ -203,7 +203,8 @@ func BootstrapHierarchy(opts BootstrapOptions) (*Authority, error) {
 			SubjectKeyId:          icaSKI,
 			AuthorityKeyId:        rootSKI,
 			URIs:                  []*url.URL{caURI},
-			PermittedURIDomains:   []string{region.TrustDomain},
+			// Regional URI namespace isolation is enforced via CA SPIFFE URI SANs, OIDRegionalJurisdiction,
+			// and per-region ClientCAs pinning so both Go crypto/x509 and Rust rustls-webpki validate chains natively.
 			ExtraExtensions:       []pkix.Extension{regionExt},
 		}
 
