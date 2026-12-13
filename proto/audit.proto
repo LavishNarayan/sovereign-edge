@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package sovereign.v1;
+
+option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+
+enum AuditEventType {
+  AUDIT_EVENT_TYPE_UNSPECIFIED = 0;
+  AUDIT_EVENT_TYPE_NODE_ATTESTED = 1;
+  AUDIT_EVENT_TYPE_CERT_RENEWED = 2;
+  AUDIT_EVENT_TYPE_CERT_REVOKED = 3;
+  AUDIT_EVENT_TYPE_NODE_QUARANTINED = 4;
+  AUDIT_EVENT_TYPE_POLICY_PUBLISHED = 5;
+  AUDIT_EVENT_TYPE_EXFILTRATION_BLOCKED = 6;
+  AUDIT_EVENT_TYPE_GEO_CLAIM_REJECTED = 7;
+  AUDIT_EVENT_TYPE_MTLS_HANDSHAKE_REJECTED = 8;
+  AUDIT_EVENT_TYPE_TENANT_CRYPTO_SHREDDED = 9;
+}
+
+message AuditEntry {
+  string event_id = 1;
+  int64 timestamp_unix_ms = 2;
+  AuditEventType event_type = 3;
+  string actor_spiffe_id = 4;
+  string subject_node_id = 5;
+  string source_region = 6;
+  string target_region = 7;
+  string decision = 8;
+  uint64 policy_version = 9;
+  uint64 revocation_epoch = 10;
+  string details = 11;
+  map<string, string> metadata = 12;
+}
+
+message SignedTreeHead {
+  uint64 tree_size = 1;
+  int64 timestamp_unix_ms = 2;
+  bytes root_hash = 3;
+  bytes signer_pubkey_ed25519 = 4;
+  bytes signature_ed25519 = 5;
+}
+
+message AppendAuditEntryRequest {
+  AuditEntry entry = 1;
+}
+
+message AppendAuditEntryResponse {
+  uint64 leaf_index = 1;
+  bytes leaf_hash = 2;
+  SignedTreeHead sth = 3;
+}
+
+message GetSignedTreeHeadRequest {}
+
+message GetSignedTreeHeadResponse {
+  SignedTreeHead sth = 1;
+}
+
+message GetInclusionProofRequest {
+  uint64 leaf_index = 1;
+  uint64 tree_size = 2;
+}
+
+message GetInclusionProofResponse {
+  uint64 leaf_index = 1;
+  uint64 tree_size = 2;
+  bytes leaf_hash = 3;
+  repeated bytes audit_path = 4;
+  AuditEntry entry = 5;
+  SignedTreeHead sth = 6;
+}
+
+message GetConsistencyProofRequest {
+  uint64 first_tree_size = 1;
+  uint64 second_tree_size = 2;
+}
+
+message GetConsistencyProofResponse {
+  uint64 first_tree_size = 1;
+  uint64 second_tree_size = 2;
+  bytes first_root_hash = 3;
+  bytes second_root_hash = 4;
+  repeated bytes consistency_path = 5;
+  SignedTreeHead second_sth = 6;
+}
+
+service AuditLedgerService {
+  rpc AppendAuditEntry(AppendAuditEntryRequest) returns (AppendAuditEntryResponse);
+  rpc GetSignedTreeHead(GetSignedTreeHeadRequest) returns (GetSignedTreeHeadResponse);
+  rpc GetInclusionProof(GetInclusionProofRequest) returns (GetInclusionProofResponse);
+  rpc GetConsistencyProof(GetConsistencyProofRequest) returns (GetConsistencyProofResponse);
+}

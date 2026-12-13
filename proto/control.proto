@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package sovereign.v1;
+
+import "audit.proto";
+import "identity.proto";
+
+option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+
+message RaftPeerInfo {
+  string node_id = 1;
+  string raft_addr = 2;
+  string grpc_addr = 3;
+  string role = 4;
+  bool is_leader = 5;
+}
+
+message RegionStatus {
+  string region = 1;
+  bool gateway_healthy = 2;
+  uint32 active_nodes = 3;
+  uint32 quarantined_nodes = 4;
+  uint32 revoked_nodes = 5;
+  double events_per_sec = 6;
+  uint64 blocked_exfiltrations = 7;
+  uint64 policy_p99_ns = 8;
+  uint64 wal_buffered_events = 9;
+  string active_kek_id = 10;
+}
+
+message NodeStatusSummary {
+  string node_id = 1;
+  string spiffe_id = 2;
+  string region = 3;
+  string cluster_id = 4;
+  NodeTrustState trust_state = 5;
+  string cert_serial_hex = 6;
+  int64 cert_expires_at_unix_ms = 7;
+  int64 last_seen_unix_ms = 8;
+}
+
+message GetClusterOverviewRequest {}
+
+message GetClusterOverviewResponse {
+  uint64 raft_term = 1;
+  uint64 raft_commit_index = 2;
+  string leader_id = 3;
+  repeated RaftPeerInfo peers = 4;
+  uint64 policy_version = 5;
+  uint64 revocation_epoch = 6;
+  repeated RegionStatus regions = 7;
+  repeated NodeStatusSummary nodes = 8;
+  SignedTreeHead latest_sth = 9;
+}
+
+message TriggerChaosScenarioRequest {
+  string scenario_id = 1;
+  string source_region = 2;
+  string target_region = 3;
+  uint32 node_count = 4;
+  map<string, string> parameters = 5;
+}
+
+message TriggerChaosScenarioResponse {
+  string scenario_id = 1;
+  bool triggered = 2;
+  bool defended = 3;
+  string summary = 4;
+  double latency_ms = 5;
+  uint64 audit_leaf_index = 6;
+  SignedTreeHead sth = 7;
+}
+
+service ControlPlaneAdminService {
+  rpc GetClusterOverview(GetClusterOverviewRequest) returns (GetClusterOverviewResponse);
+  rpc TriggerChaosScenario(TriggerChaosScenarioRequest) returns (TriggerChaosScenarioResponse);
+}

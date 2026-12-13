@@ -1,0 +1,114 @@
+syntax = "proto3";
+
+package sovereign.v1;
+
+option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+
+enum DataClassification {
+  DATA_CLASSIFICATION_UNSPECIFIED = 0;
+  DATA_CLASSIFICATION_PUBLIC = 1;
+  DATA_CLASSIFICATION_RESTRICTED_PII = 2;
+  DATA_CLASSIFICATION_SOVEREIGN_STRICT = 3;
+}
+
+enum ComplianceRegime {
+  COMPLIANCE_REGIME_UNSPECIFIED = 0;
+  COMPLIANCE_REGIME_GDPR = 1;
+  COMPLIANCE_REGIME_INDIA_DPDP = 2;
+  COMPLIANCE_REGIME_US_FEDRAMP = 3;
+}
+
+enum PolicyEffect {
+  POLICY_EFFECT_UNSPECIFIED = 0;
+  POLICY_EFFECT_ALLOW = 1;
+  POLICY_EFFECT_DENY = 2;
+  POLICY_EFFECT_DENY_AND_QUARANTINE = 3;
+}
+
+message TimeWindowUtc {
+  uint32 start_hour_utc = 1;
+  uint32 end_hour_utc = 2;
+  uint32 days_of_week_mask = 3;
+}
+
+message JurisdictionRule {
+  string rule_id = 1;
+  string source_region = 2;
+  string destination_region = 3;
+  repeated DataClassification classifications = 4;
+  ComplianceRegime regime = 5;
+  repeated string allowed_egress_targets = 6;
+  repeated string allowed_cidrs = 7;
+  TimeWindowUtc active_window = 8;
+  PolicyEffect effect = 9;
+  int32 priority = 10;
+  string rationale = 11;
+}
+
+message PolicyBundle {
+  uint64 version = 1;
+  string bundle_id = 2;
+  int64 compiled_at_unix_ns = 3;
+  repeated JurisdictionRule rules = 4;
+  bytes sha256_digest = 5;
+  bytes signer_pubkey_ed25519 = 6;
+  bytes signature_ed25519 = 7;
+}
+
+message PublishPolicyBundleRequest {
+  repeated JurisdictionRule rules = 1;
+  string author = 2;
+}
+
+message PublishPolicyBundleResponse {
+  PolicyBundle bundle = 1;
+  uint64 audit_leaf_index = 2;
+}
+
+message EvaluatePolicyRequest {
+  string source_region = 1;
+  string destination_region = 2;
+  string spiffe_id = 3;
+  string tenant_id = 4;
+  DataClassification classification = 5;
+  string egress_target = 6;
+  string client_ip = 7;
+  int64 eval_timestamp_unix_ns = 8;
+}
+
+message EvaluatePolicyResponse {
+  PolicyEffect effect = 1;
+  string matched_rule_id = 2;
+  ComplianceRegime regime = 3;
+  uint64 eval_duration_ns = 4;
+  string denial_reason = 5;
+  uint64 policy_version = 6;
+}
+
+message StreamPolicyBundlesRequest {
+  string gateway_id = 1;
+  string region = 2;
+  uint64 known_version = 3;
+}
+
+message ShredTenantKeysRequest {
+  string region = 1;
+  string tenant_id = 2;
+  string reason = 3;
+  string requested_by = 4;
+}
+
+message ShredTenantKeysResponse {
+  bool shredded = 1;
+  uint32 destroyed_dek_count = 2;
+  int64 shredded_at_unix_ms = 3;
+  string tombstone_hash_hex = 4;
+  uint64 audit_leaf_index = 5;
+}
+
+service PolicyService {
+  rpc PublishPolicyBundle(PublishPolicyBundleRequest) returns (PublishPolicyBundleResponse);
+  rpc EvaluatePolicy(EvaluatePolicyRequest) returns (EvaluatePolicyResponse);
+  rpc StreamPolicyBundles(StreamPolicyBundlesRequest) returns (stream PolicyBundle);
+  rpc ShredTenantKeys(ShredTenantKeysRequest) returns (ShredTenantKeysResponse);
+}

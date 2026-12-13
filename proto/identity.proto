@@ -1,0 +1,165 @@
+syntax = "proto3";
+
+package sovereign.v1;
+
+option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+
+enum NodeTrustState {
+  NODE_TRUST_STATE_UNSPECIFIED = 0;
+  NODE_TRUST_STATE_PENDING = 1;
+  NODE_TRUST_STATE_ACTIVE = 2;
+  NODE_TRUST_STATE_QUARANTINED = 3;
+  NODE_TRUST_STATE_REVOKED = 4;
+}
+
+enum RevocationReason {
+  REVOCATION_REASON_UNSPECIFIED = 0;
+  REVOCATION_REASON_KEY_COMPROMISE = 1;
+  REVOCATION_REASON_GEO_VIOLATION = 2;
+  REVOCATION_REASON_POLICY_EXFILTRATION = 3;
+  REVOCATION_REASON_ADMIN_STORM = 4;
+  REVOCATION_REASON_SUPERSEDED = 5;
+}
+
+message GeoClaimToken {
+  string spiffe_id = 1;
+  string region = 2;
+  string allowed_cidr = 3;
+  uint32 asn = 4;
+  uint64 max_rtt_us = 5;
+  int64 issued_at_unix_ms = 6;
+  int64 expires_at_unix_ms = 7;
+  bytes token_nonce = 8;
+  bytes signature_ed25519 = 9;
+}
+
+message RequestChallengeRequest {
+  string node_id = 1;
+  string region = 2;
+  string cluster_id = 3;
+  bytes hardware_pubkey_ed25519 = 4;
+}
+
+message RequestChallengeResponse {
+  string challenge_id = 1;
+  bytes nonce = 2;
+  int64 expires_at_unix_ms = 3;
+  string leader_id = 4;
+}
+
+message AttestNodeRequest {
+  string challenge_id = 1;
+  string node_id = 2;
+  string region = 3;
+  string cluster_id = 4;
+  bytes nonce = 5;
+  bytes csr_der = 6;
+  bytes quote_signature_ed25519 = 7;
+  bytes hardware_pubkey_ed25519 = 8;
+  string client_subnet_cidr = 9;
+  uint32 client_asn = 10;
+}
+
+message IssuedIdentity {
+  string spiffe_id = 1;
+  string cert_serial_hex = 2;
+  bytes leaf_cert_pem = 3;
+  bytes intermediate_ca_pem = 4;
+  bytes root_ca_pem = 5;
+  int64 not_before_unix_ms = 6;
+  int64 not_after_unix_ms = 7;
+  GeoClaimToken geo_claim_token = 8;
+  uint64 revocation_epoch = 9;
+}
+
+message AttestNodeResponse {
+  IssuedIdentity identity = 1;
+}
+
+message RenewIdentityRequest {
+  string spiffe_id = 1;
+  string current_serial_hex = 2;
+  bytes csr_der = 3;
+}
+
+message RenewIdentityResponse {
+  IssuedIdentity identity = 1;
+}
+
+message RevokeIdentityRequest {
+  string spiffe_id = 1;
+  string cert_serial_hex = 2;
+  string region = 3;
+  RevocationReason reason = 4;
+  string operator_note = 5;
+}
+
+message RevokeIdentityResponse {
+  uint64 revocation_epoch = 1;
+  int64 revoked_at_unix_ms = 2;
+}
+
+message BatchRevokeRequest {
+  repeated RevokeIdentityRequest targets = 1;
+}
+
+message BatchRevokeResponse {
+  uint64 latest_revocation_epoch = 1;
+  uint32 revoked_count = 2;
+  int64 revoked_at_unix_ms = 3;
+}
+
+message QuarantineNodeRequest {
+  string spiffe_id = 1;
+  string node_id = 2;
+  string region = 3;
+  string violation_reason = 4;
+  string detected_by_gateway_id = 5;
+  bytes evidence_hash = 6;
+}
+
+message QuarantineNodeResponse {
+  bool quarantined = 1;
+  uint64 revocation_epoch = 2;
+  uint64 audit_leaf_index = 3;
+}
+
+message StreamRevocationsRequest {
+  string gateway_id = 1;
+  string region = 2;
+  uint64 from_epoch = 3;
+}
+
+message BloomFilterSnapshot {
+  uint32 bit_count = 1;
+  uint32 hash_count = 2;
+  bytes bits = 3;
+  uint32 item_count = 4;
+}
+
+message RevocationEntry {
+  uint64 epoch = 1;
+  string cert_serial_hex = 2;
+  string spiffe_id = 3;
+  string node_id = 4;
+  string region = 5;
+  RevocationReason reason = 6;
+  int64 revoked_at_unix_ms = 7;
+}
+
+message RevocationDelta {
+  uint64 latest_epoch = 1;
+  repeated RevocationEntry entries = 2;
+  BloomFilterSnapshot bloom_filter = 3;
+  int64 published_at_unix_ms = 4;
+}
+
+service IdentityService {
+  rpc RequestChallenge(RequestChallengeRequest) returns (RequestChallengeResponse);
+  rpc AttestNode(AttestNodeRequest) returns (AttestNodeResponse);
+  rpc RenewIdentity(RenewIdentityRequest) returns (RenewIdentityResponse);
+  rpc RevokeIdentity(RevokeIdentityRequest) returns (RevokeIdentityResponse);
+  rpc BatchRevoke(BatchRevokeRequest) returns (BatchRevokeResponse);
+  rpc QuarantineNode(QuarantineNodeRequest) returns (QuarantineNodeResponse);
+  rpc StreamRevocations(StreamRevocationsRequest) returns (stream RevocationDelta);
+}

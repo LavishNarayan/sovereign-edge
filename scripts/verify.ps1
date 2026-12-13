@@ -1,0 +1,152 @@
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [string]$Phase = "verify-phase0"
+)
+
+$ErrorActionPreference = "Stop"
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $repoRoot
+
+function Invoke-Step {
+    param(
+        [string]$Title,
+        [scriptblock]$Action
+    )
+    Write-Host "`n>>> $Title" -ForegroundColor Cyan
+    & $Action
+    if ($LASTEXITCODE -ne 0) {
+        throw "Step failed ($Title) with exit code $LASTEXITCODE"
+    }
+}
+
+try {
+    # Ensure user-space toolchains are discoverable on Windows PowerShell
+    $tcRoot = "$env:USERPROFILE\.local\toolchains"
+    $extraPaths = @(
+        "$tcRoot\go\bin",
+        "$env:USERPROFILE\go\bin",
+        "$env:USERPROFILE\.cargo\bin",
+        "$tcRoot\protoc\bin",
+        "$tcRoot\w64devkit\bin"
+    ) | Where-Object { Test-Path $_ }
+    if ($extraPaths.Count -gt 0) {
+        $env:PATH = ($extraPaths -join ";") + ";" + $env:PATH
+    }
+    $env:CGO_ENABLED = "1"
+
+    $normalized = $Phase.ToLowerInvariant().Trim()
+    switch -Regex ($normalized) {
+        "^(0|phase0|verify-phase0)$" { $targetPhase = "phase0" }
+        "^(1|phase1|verify-phase1)$" { $targetPhase = "phase1" }
+        "^(2|phase2|verify-phase2)$" { $targetPhase = "phase2" }
+        "^(3|phase3|verify-phase3)$" { $targetPhase = "phase3" }
+        "^(4|phase4|verify-phase4)$" { $targetPhase = "phase4" }
+        "^(5|phase5|verify-phase5)$" { $targetPhase = "phase5" }
+        "^(6|phase6|verify-phase6)$" { $targetPhase = "phase6" }
+        "^(7|phase7|verify-phase7)$" { $targetPhase = "phase7" }
+        "^(8|phase8|verify-phase8|bench-all)$" { $targetPhase = "phase8" }
+        default { throw "Unknown verification target '$Phase'. Expected verify-phase0 .. verify-phase8." }
+    }
+
+    Write-Host "=================================================================" -ForegroundColor Green
+    Write-Host " SOVEREIGN EDGE - VERIFICATION RUNNER ($targetPhase)" -ForegroundColor Green
+    Write-Host "=================================================================" -ForegroundColor Green
+
+    # 1. Toolchain audit
+    Invoke-Step "Auditing Toolchains" {
+        go version
+        if ($LASTEXITCODE -ne 0) { throw "go missing" }
+        rustc --version
+        if ($LASTEXITCODE -ne 0) { throw "rustc missing" }
+        cargo --version
+        if ($LASTEXITCODE -ne 0) { throw "cargo missing" }
+        node --version
+        if ($LASTEXITCODE -ne 0) { throw "node missing" }
+        npm --version
+        if ($LASTEXITCODE -ne 0) { throw "npm missing" }
+        protoc --version
+        if ($LASTEXITCODE -ne 0) { throw "protoc missing" }
+        $global:LASTEXITCODE = 0
+    }
+
+    # 2. Required Architecture Docs, ADRs & Protobuf Contracts Check
+    Invoke-Step "Validating Monorepo Layout, Architecture Specs, ADRs & Protobuf Contracts" {
+        $requiredFiles = @(
+            "docs/ARCHITECTURE.md",
+            "docs/THREAT_MODEL.md",
+            "docs/PROTOCOL.md",
+            "docs/adr/0001-polyglot-go-rust.md",
+            "docs/adr/0002-raft-control-plane.md",
+            "docs/adr/0003-spiffe-regional-pki.md",
+            "docs/adr/0004-wal-backpressure.md",
+            "docs/adr/0005-merkle-transparency-log.md",
+            "proto/identity.proto",
+            "proto/policy.proto",
+            "proto/telemetry.proto",
+            "proto/audit.proto",
+            "proto/control.proto",
+            "Makefile",
+            "scripts/verify.ps1"
+        )
+        foreach ($f in $requiredFiles) {
+            if (-not (Test-Path $f)) {
+                throw "Missing required deliverable: $f"
+            }
+            $len = (Get-Item $f).Length
+            if ($len -lt 200) {
+                throw "Deliverable appears empty or stubbed ($len bytes): $f"
+            }
+            Write-Host ("  [OK] {0,-45} ({1,6} bytes)" -f $f, $len)
+        }
+        $global:LASTEXITCODE = 0
+    }
+
+    # 3. Protobuf Generation Verification
+    Invoke-Step "Regenerating & Verifying Protobuf Bindings" {
+        & "$PSScriptRoot\proto-gen.ps1"
+    }
+
+    # 4. Go Vet, Build & Race-Detector Test Gate
+    Invoke-Step "Go Plane Verification (go vet, go build, go test -race ./...)" {
+        go vet ./...
+        if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+        go build ./...
+        if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+        go test -race -count=1 ./...
+        if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+    }
+
+    # 5. Rust Edge Agent Clippy & Test Gate
+    Invoke-Step "Rust Edge Agent Verification (cargo clippy -D warnings & cargo test)" {
+        Push-Location "edge-agent"
+        try {
+            cargo clippy --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+            cargo test
+            if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    # 6. Web Console TypeScript & Production Bundle Gate
+    Invoke-Step "Web Operations Console Verification (tsc --noEmit & vite build)" {
+        Push-Location "web"
+        try {
+            npm run build
+            if ($LASTEXITCODE -ne 0) { throw "web npm run build failed" }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    $sw.Stop()
+    Write-Host "`n=================================================================" -ForegroundColor Green
+    Write-Host (" [PASS] verify-{0} completed cleanly in {1:N2}s" -f $targetPhase, $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+    Write-Host "=================================================================" -ForegroundColor Green
+} finally {
+    Pop-Location
+}

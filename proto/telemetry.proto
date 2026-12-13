@@ -1,0 +1,102 @@
+syntax = "proto3";
+
+package sovereign.v1;
+
+import "policy.proto";
+
+option go_package = "github.com/sovereign-edge/sovereign-edge/proto/gen/go/sovereign/v1;sovereignv1";
+
+enum BackpressureLevel {
+  BACKPRESSURE_LEVEL_UNSPECIFIED = 0;
+  BACKPRESSURE_LEVEL_NORMAL = 1;
+  BACKPRESSURE_LEVEL_ELEVATED = 2;
+  BACKPRESSURE_LEVEL_CONGESTED = 3;
+  BACKPRESSURE_LEVEL_SHED = 4;
+}
+
+enum CompressionCodec {
+  COMPRESSION_CODEC_NONE = 0;
+  COMPRESSION_CODEC_ZSTD = 1;
+}
+
+message DlpFinding {
+  string pattern_type = 1;
+  string redacted_sample = 2;
+  DataClassification upgraded_classification = 3;
+}
+
+message TelemetryEvent {
+  string event_id = 1;
+  uint64 sequence_no = 2;
+  int64 timestamp_unix_ns = 3;
+  string source_region = 4;
+  string destination_region = 5;
+  string spiffe_id = 6;
+  string node_id = 7;
+  string tenant_id = 8;
+  string service_name = 9;
+  DataClassification classification = 10;
+  bool dlp_upgraded = 11;
+  repeated DlpFinding dlp_findings = 12;
+  bytes payload = 13;
+  map<string, string> attributes = 14;
+  string trace_id = 15;
+  string span_id = 16;
+}
+
+message TelemetryBatch {
+  string batch_id = 1;
+  string node_id = 2;
+  string spiffe_id = 3;
+  string source_region = 4;
+  string target_region = 5;
+  string tenant_id = 6;
+  uint64 first_seq_no = 7;
+  uint64 last_seq_no = 8;
+  uint32 event_count = 9;
+  DataClassification max_classification = 10;
+  CompressionCodec codec = 11;
+  bytes compressed_events = 12;
+  repeated TelemetryEvent events = 13;
+  uint32 uncompressed_byte_len = 14;
+  uint32 crc32c = 15;
+  int64 sent_at_unix_ns = 16;
+  string idempotency_key = 17;
+}
+
+message TelemetryAck {
+  string batch_id = 1;
+  uint64 acked_up_to_seq_no = 2;
+  uint32 accepted_count = 3;
+  uint32 rejected_count = 4;
+  BackpressureLevel backpressure = 5;
+  uint32 recommended_batch_size = 6;
+  uint32 recommended_flush_interval_ms = 7;
+  uint64 gateway_proc_time_us = 8;
+  uint64 policy_eval_time_ns = 9;
+  string rejection_reason = 10;
+}
+
+message EncryptedRegionalEnvelope {
+  string envelope_id = 1;
+  string region = 2;
+  string tenant_id = 3;
+  string dek_key_id = 4;
+  uint64 key_epoch = 5;
+  DataClassification classification = 6;
+  uint64 first_seq_no = 7;
+  uint64 last_seq_no = 8;
+  uint32 event_count = 9;
+  bytes wrapped_dek = 10;
+  bytes dek_nonce = 11;
+  bytes ciphertext = 12;
+  bytes data_nonce = 13;
+  bytes aad = 14;
+  int64 sealed_at_unix_ns = 15;
+  string gateway_id = 16;
+}
+
+service TelemetryIngressService {
+  rpc StreamTelemetry(stream TelemetryBatch) returns (stream TelemetryAck);
+  rpc IngestBatch(TelemetryBatch) returns (TelemetryAck);
+}

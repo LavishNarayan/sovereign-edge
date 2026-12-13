@@ -1,0 +1,56 @@
+.PHONY: all proto test-go test-rust build-web \
+        verify-phase0 verify-phase1 verify-phase2 verify-phase3 verify-phase4 \
+        verify-phase5 verify-phase6 verify-phase7 verify-phase8 bench-all clean
+
+CGO_ENABLED ?= 1
+
+all: verify-phase0
+
+proto:
+	@sh ./scripts/proto-gen.sh
+
+test-go:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -count=1 ./...
+
+test-rust:
+	cd edge-agent && cargo clippy --all-targets -- -D warnings
+	cd edge-agent && cargo test
+
+build-web:
+	cd web && npm run build
+
+verify-phase0: proto test-go test-rust build-web
+	@echo "[PASS] verify-phase0 completed cleanly."
+
+verify-phase1: test-go
+	@echo "[PASS] verify-phase1 completed cleanly."
+
+verify-phase2: test-go
+	@echo "[PASS] verify-phase2 completed cleanly."
+
+verify-phase3: test-go
+	@echo "[PASS] verify-phase3 completed cleanly."
+
+verify-phase4: test-rust
+	@echo "[PASS] verify-phase4 completed cleanly."
+
+verify-phase5: test-go
+	@echo "[PASS] verify-phase5 completed cleanly."
+
+verify-phase6: test-go build-web
+	@echo "[PASS] verify-phase6 completed cleanly."
+
+verify-phase7: test-go test-rust build-web
+	@echo "[PASS] verify-phase7 completed cleanly."
+
+verify-phase8: proto test-go test-rust build-web
+	@echo "[PASS] verify-phase8 completed cleanly."
+
+bench-all:
+	CGO_ENABLED=$(CGO_ENABLED) go test -bench=. -benchmem ./...
+
+clean:
+	cd edge-agent && cargo clean
+	rm -rf web/dist bin
