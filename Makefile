@@ -41,7 +41,13 @@ verify-phase2:
 	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzPolicyBundleAndEvaluate$$ -fuzztime=10s ./control-plane/pkg/policy
 	@echo "[PASS] verify-phase2 completed cleanly."
 
-verify-phase3: test-go
+verify-phase3:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go run ./gateway/cmd/gateway -check-config
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -count=1 ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./gateway/...
+	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzGatewayGeoClaimAndZstdFrame$$ -fuzztime=10s ./gateway/pkg/ingest
 	@echo "[PASS] verify-phase3 completed cleanly."
 
 verify-phase4: test-rust

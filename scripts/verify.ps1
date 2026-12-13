@@ -171,6 +171,29 @@ try {
             }
         }
 
+        "phase3" {
+            Invoke-Step "Go Vet, Build & Gateway Config Verification" {
+                go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                go run ./gateway/cmd/gateway -check-config; if ($LASTEXITCODE -ne 0) { throw "gateway check-config failed" }
+            }
+
+            Invoke-Step "Phase 3 Full Monorepo Race-Detector Verification (go test -race ./...)" {
+                go test -race -count=1 ./...
+                if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+            }
+
+            Invoke-Step "Phase 3 Verbose Gateway Enforcement Suite (TLS 1.3 mTLS, Cross-Region Block, Geo-Claim Quarantine, Mid-Stream Revocation, 64MB Zstd Bomb, AIMD Rate Limit)" {
+                go test -race -v -count=1 ./gateway/...
+                if ($LASTEXITCODE -ne 0) { throw "gateway verbose race suite failed" }
+            }
+
+            Invoke-Step "Phase 3 Fuzz Testing (FuzzGatewayGeoClaimAndZstdFrame - 10s)" {
+                go test -fuzz=^FuzzGatewayGeoClaimAndZstdFrame$ -fuzztime=10s ./gateway/pkg/ingest
+                if ($LASTEXITCODE -ne 0) { throw "gateway fuzz test failed" }
+            }
+        }
+
         default {
             Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
                 go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/url"
 	"time"
 
@@ -395,6 +396,101 @@ func GenerateWorkloadCSR(commonName string) (*ecdsa.PrivateKey, []byte, error) {
 		return nil, nil, err
 	}
 	return priv, csrDER, nil
+}
+
+// IssueGatewayServerCertificate mints an ECDSA P-256 TLS 1.3 server certificate & PEM private key for a
+// regional Boundary Gateway, chained strictly to reg's Intermediate CA with SANs for SPIFFE, DNS, and loopback IPs.
+func (a *Authority) IssueGatewayServerCertificate(
+	reg, gatewayID string,
+	dnsNames []string,
+	ipAddrs []net.IP,
+	ttl time.Duration,
+	now time.Time,
+) (certChainPEM, keyPEM []byte, serialHex string, err error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if ttl <= 0 {
+		ttl = a.defaultLeafTTL
+	}
+	ica, ok := a.Intermediates[reg]
+	if !ok {
+		return nil, nil, "", fmt.Errorf("%w: %q", region.ErrInvalidRegion, reg)
+	}
+	spiffeStr, err := region.FormatSPIFFEID(reg, "gateway", gatewayID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	spiffeURL, err := url.Parse(spiffeStr)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	serial, sHex, err := newSerialNumber()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	ski, err := computeSubjectKeyID(&priv.PublicKey)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	regionExt, err := buildRegionExtension(reg)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	if len(dnsNames) == 0 {
+		dnsNames = []string{"localhost", "gateway-" + reg, "gateway." + reg + ".sovereign.internal"}
+	}
+	if len(ipAddrs) == 0 {
+		ipAddrs = []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback}
+	}
+
+	notBefore := now.Add(-2 * time.Second)
+	if ttl < 30*time.Second {
+		notBefore = now
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:         gatewayID,
+			Organization:       []string{"Sovereign Edge Boundary Gateway"},
+			OrganizationalUnit: []string{reg, "gateway"},
+		},
+		NotBefore:             notBefore,
+		NotAfter:              now.Add(ttl),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		SubjectKeyId:          ski,
+		AuthorityKeyId:        ica.Cert.SubjectKeyId,
+		URIs:                  []*url.URL{spiffeURL},
+		DNSNames:              dnsNames,
+		IPAddresses:           ipAddrs,
+		ExtraExtensions:       []pkix.Extension{regionExt},
+	}
+
+	leafDER, err := x509.CreateCertificate(rand.Reader, tmpl, ica.Cert, &priv.PublicKey, ica.PrivateKey)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("sign gateway server cert: %w", err)
+	}
+	pkcs8Key, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	var chainBuf bytes.Buffer
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	_ = pem.Encode(&chainBuf, &pem.Block{Type: "CERTIFICATE", Bytes: ica.CertDER})
+
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8Key})
+	return chainBuf.Bytes(), keyPEM, sHex, nil
 }
 
 // VerifyRegionalLeaf cryptographically verifies a leaf certificate strictly against expectedRegion's
