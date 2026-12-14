@@ -69,7 +69,7 @@ func NewNATSRegionalSink(cfg RegionalSinkConfig) (*NATSRegionalSink, error) {
 	}
 	maxBytes := cfg.MaxBytes
 	if maxBytes <= 0 {
-		maxBytes = 128 * 1024 * 1024 // 128 MiB bounded stream storage
+		maxBytes = 64 * 1024 * 1024 // 64 MiB bounded stream storage per region
 	}
 
 	wildcardSubj := fmt.Sprintf("sovereign.%s.telemetry.>", cfg.Region)
@@ -141,10 +141,10 @@ func (s *NATSRegionalSink) PublishEnvelope(ctx context.Context, env *sovereignv1
 		return fmt.Errorf("marshal EncryptedRegionalEnvelope: %w", err)
 	}
 
-	// Deterministic deduplication key: (region, tenant_id, first_seq_no, last_seq_no) or explicit envelope_id
-	dedupID := fmt.Sprintf("%s:%s:%d:%d", env.GetRegion(), env.GetTenantId(), env.GetFirstSeqNo(), env.GetLastSeqNo())
-	if env.GetFirstSeqNo() == 0 && env.GetLastSeqNo() == 0 && env.GetEnvelopeId() != "" {
-		dedupID = env.GetEnvelopeId()
+	// Deterministic deduplication key: explicit envelope_id / batch idempotency key, falling back to sequence tuple
+	dedupID := env.GetEnvelopeId()
+	if dedupID == "" {
+		dedupID = fmt.Sprintf("%s:%s:%d:%d", env.GetRegion(), env.GetTenantId(), env.GetFirstSeqNo(), env.GetLastSeqNo())
 	}
 
 	msg := nats.NewMsg(subj)

@@ -273,6 +273,41 @@ try {
             }
         }
 
+        "phase6" {
+            $auditBin = Join-Path $env:TEMP "sovereign-audit-phase6.exe"
+            try {
+                Invoke-Step "Building Production React + TypeScript War-Room Console (tsc --noEmit && vite build)" {
+                    Push-Location "web"
+                    try {
+                        npm run build
+                        if ($LASTEXITCODE -ne 0) { throw "web npm run build failed" }
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                Invoke-Step "Go Vet & Full Monorepo Binary Build (including sovereign-devstack --demo-console)" {
+                    go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                    go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                    go build -o $auditBin ./audit-ledger/cmd/sovereign-audit
+                    if ($LASTEXITCODE -ne 0) { throw "build sovereign-audit failed" }
+                    $env:SOVEREIGN_AUDIT_BIN = $auditBin
+                }
+
+                Invoke-Step "Phase 6 Full Monorepo Race-Detector Suite (go test -race ./...)" {
+                    go test -race -p 4 -count=1 ./...
+                    if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+                }
+
+                Invoke-Step "Phase 6 Verbose Ops REST, Concurrent SSE, 4 Live Red-Team Chaos Triggers & Static SPA Serving Suite" {
+                    go test -race -v -count=1 ./control-plane/pkg/opsapi
+                    if ($LASTEXITCODE -ne 0) { throw "opsapi verbose race test failed" }
+                }
+            } finally {
+                Remove-Item -Force $auditBin -ErrorAction SilentlyContinue
+            }
+        }
+
         default {
             Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
                 go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }

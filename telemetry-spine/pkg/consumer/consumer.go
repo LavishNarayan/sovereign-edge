@@ -84,7 +84,7 @@ func New(cfg Config) (*RegionalBatchConsumer, error) {
 			Subjects:   []string{subj},
 			Storage:    nats.FileStorage,
 			Duplicates: natsbus.DedupWindowDefault,
-			MaxBytes:   128 * 1024 * 1024,
+			MaxBytes:   64 * 1024 * 1024,
 		})
 	}
 

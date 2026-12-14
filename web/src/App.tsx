@@ -1,44 +1,175 @@
-import { ShieldCheck, GlobeLock, Activity } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  connectWarRoomSSE,
+  fetchAuditSTH,
+  fetchMetricsSnapshot,
+  fetchTopology,
+} from './api/client';
+import { ChaosWarRoomPanel } from './components/ChaosWarRoomPanel';
+import { MerkleAuditInspector } from './components/MerkleAuditInspector';
+import { MetricsKPIStrip } from './components/MetricsKPIStrip';
+import { RegionalTopologyMap } from './components/RegionalTopologyMap';
+import { TopStatusBar } from './components/TopStatusBar';
+import type {
+  AuditLeaf,
+  ChaosActionResponse,
+  MetricsSnapshotResponse,
+  SSEConnectionState,
+  STHSummaryInfo,
+  SecurityAlertPayload,
+  TopologyResponse,
+} from './types/sovereign';
 
-const REGIONS = [
-  { id: 'eu-central', regime: 'GDPR Sovereign Boundary', status: 'ISOLATED' },
-  { id: 'in-west', regime: 'India DPDP Sovereign Boundary', status: 'ISOLATED' },
-  { id: 'us-east', regime: 'US FedRAMP-Style Boundary', status: 'ISOLATED' },
-] as const;
+const MAX_SPARKLINE_POINTS = 28;
+const MAX_ALERT_FEED = 30;
 
 export default function App() {
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-8">
-      <header className="max-w-6xl mx-auto border-b border-slate-800 pb-6 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <ShieldCheck className="w-8 h-8 text-emerald-400" />
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight">Sovereign Edge</h1>
-            <p className="text-sm text-slate-400">
-              Geo-Fenced Zero-Trust Control Plane &amp; Tamper-Evident Telemetry Spine
-            </p>
-          </div>
-        </div>
-        <span className="inline-flex items-center gap-2 rounded-full bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-400 ring-1 ring-emerald-500/30">
-          <Activity className="w-3.5 h-3.5" />
-          Phase 0 Baseline Ready (Full Live SSE War-Room in Phase 6)
-        </span>
-      </header>
+  const [sseState, setSseState] = useState<SSEConnectionState>('CONNECTING');
+  const [topology, setTopology] = useState<TopologyResponse | null>(null);
+  const [metrics, setMetrics] = useState<MetricsSnapshotResponse | null>(null);
+  const [auditSTH, setAuditSTH] = useState<STHSummaryInfo | null>(null);
+  const [auditEntries, setAuditEntries] = useState<AuditLeaf[]>([]);
+  const [alerts, setAlerts] = useState<SecurityAlertPayload[]>([]);
+  const [lastVerdict, setLastVerdict] = useState<ChaosActionResponse | null>(
+    null,
+  );
+  const [epsHistory, setEpsHistory] = useState<number[]>([]);
+  const [p99History, setP99History] = useState<number[]>([]);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-      <main className="max-w-6xl mx-auto mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
-        {REGIONS.map((r) => (
-          <section
-            key={r.id}
-            className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 flex flex-col gap-2"
-          >
-            <div className="flex items-center justify-between">
-              <span className="font-mono text-sm font-semibold text-sky-400">{r.id}</span>
-              <GlobeLock className="w-4 h-4 text-emerald-400" />
-            </div>
-            <p className="text-xs text-slate-400">{r.regime}</p>
-            <div className="mt-2 text-xs font-mono text-emerald-300">Status: {r.status}</div>
-          </section>
-        ))}
+  const refreshSnapshots = useCallback(async () => {
+    try {
+      const [topo, met, audit] = await Promise.all([
+        fetchTopology(),
+        fetchMetricsSnapshot(),
+        fetchAuditSTH(35),
+      ]);
+      setTopology(topo);
+      setMetrics(met);
+      setAuditSTH(audit.sth);
+      setAuditEntries(audit.recent_entries);
+      setEpsHistory((prev) =>
+        [...prev, met.events_per_sec].slice(-MAX_SPARKLINE_POINTS),
+      );
+      setP99History((prev) =>
+        [
+          ...prev,
+          met.policy_eval.p99_ms > 0
+            ? met.policy_eval.p99_ms
+            : met.policy_eval.avg_us / 1000,
+        ].slice(-MAX_SPARKLINE_POINTS),
+      );
+    } catch {
+      // Initial boot or transient reconnect; SSE + retry loop handles recovery
+    }
+  }, []);
+
+  // Initial fetch + periodic metrics & audit STH refresh
+  useEffect(() => {
+    void refreshSnapshots();
+    const pollId = window.setInterval(() => {
+      void fetchMetricsSnapshot()
+        .then((met) => {
+          setMetrics(met);
+          setEpsHistory((prev) =>
+            [...prev, met.events_per_sec].slice(-MAX_SPARKLINE_POINTS),
+          );
+          setP99History((prev) =>
+            [
+              ...prev,
+              met.policy_eval.p99_ms > 0
+                ? met.policy_eval.p99_ms
+                : met.policy_eval.avg_us / 1000,
+            ].slice(-MAX_SPARKLINE_POINTS),
+          );
+        })
+        .catch(() => undefined);
+
+      void fetchAuditSTH(35)
+        .then((audit) => {
+          setAuditSTH(audit.sth);
+          setAuditEntries(audit.recent_entries);
+        })
+        .catch(() => undefined);
+    }, 1500);
+
+    return () => window.clearInterval(pollId);
+  }, [refreshSnapshots]);
+
+  // Real-time Server-Sent Events subscription
+  useEffect(() => {
+    const disconnect = connectWarRoomSSE({
+      onStateChange: setSseState,
+      onTopologyUpdate: (topo) => {
+        setTopology(topo);
+        setAuditSTH(topo.merkle_sth);
+      },
+      onSecurityAlert: (alert) => {
+        setAlerts((prev) => {
+          if (prev.some((x) => x.alert_id === alert.alert_id)) {
+            return prev;
+          }
+          return [alert, ...prev].slice(0, MAX_ALERT_FEED);
+        });
+      },
+      onAuditAppend: (leaf) => {
+        setAuditEntries((prev) => {
+          if (prev.some((x) => x.leaf_index === leaf.leaf_index)) {
+            return prev;
+          }
+          return [leaf, ...prev].slice(0, 35);
+        });
+      },
+      onChaosResult: (res) => {
+        setLastVerdict(res);
+        setAuditSTH(res.latest_sth);
+      },
+    });
+    return disconnect;
+  }, []);
+
+  // Smooth 250ms clock tick for live mTLS Certificate TTL progress bars
+  useEffect(() => {
+    const tickId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 250);
+    return () => window.clearInterval(tickId);
+  }, []);
+
+  const handleChaosCompleted = useCallback(
+    (res: ChaosActionResponse) => {
+      setLastVerdict(res);
+      void refreshSnapshots();
+    },
+    [refreshSnapshots],
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+      <TopStatusBar sseState={sseState} topology={topology} />
+
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        <MetricsKPIStrip
+          metrics={metrics}
+          epsHistory={epsHistory}
+          p99History={p99History}
+        />
+
+        <RegionalTopologyMap
+          regions={topology?.regions ?? []}
+          nowMs={nowMs}
+        />
+
+        <ChaosWarRoomPanel
+          alerts={alerts}
+          lastVerdict={lastVerdict}
+          onChaosCompleted={handleChaosCompleted}
+        />
+
+        <MerkleAuditInspector
+          sth={auditSTH ?? topology?.merkle_sth ?? null}
+          entries={auditEntries}
+        />
       </main>
     </div>
   );

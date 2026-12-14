@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/kms"
+	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/opsapi"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/pki"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/policy"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/raftcluster"
@@ -57,7 +58,15 @@ func main() {
 	reg := flag.String("region", region.EUCentral, "Sovereign region for boundary gateway")
 	leafTTL := flag.Duration("leaf-ttl", 5*time.Minute, "Issued leaf certificate TTL")
 	dataDir := flag.String("data-dir", "", "Temporary data directory for Raft BoltDB")
+	demoConsole := flag.Bool("demo-console", false, "Boot full 3-node Raft + 3-region TLS 1.3 + NATS + Merkle War-Room Console on --http-addr")
+	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "HTTP bind address for --demo-console War-Room Console")
+	webDist := flag.String("web-dist", filepath.Join("web", "dist"), "Path to compiled web/dist frontend bundle for --demo-console")
 	flag.Parse()
+
+	if *demoConsole {
+		runDemoWarRoomConsole(*httpAddr, *webDist, *dataDir, *leafTTL)
+		return
+	}
 
 	dir := *dataDir
 	var cleanDir bool
@@ -357,4 +366,42 @@ func main() {
 	gwMu.Unlock()
 	_ = cpSrv.Close()
 	regKMS.Close()
+}
+
+func runDemoWarRoomConsole(httpAddr, webDist, dataDir string, leafTTL time.Duration) {
+	if leafTTL <= 0 || leafTTL == 5*time.Minute {
+		// Default to 90s leaf TTL in interactive War-Room demo so live 70%-TTL mTLS rotations are visibly observable!
+		leafTTL = 90 * time.Second
+	}
+	fmt.Println("Booting Sovereign Edge Multi-Region Zero-Trust Stack (3-Node Raft + 3 TLS 1.3 Gateways + NATS JetStream + RFC 6962 Merkle Ledger)...")
+	stack, err := opsapi.NewLiveMultiRegionStack(opsapi.StackConfig{
+		DataDir:                 dataDir,
+		LeafCertTTL:             leafTTL,
+		EnableBackgroundTraffic: true,
+		TrafficInterval:         900 * time.Millisecond,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "boot live multi-region stack failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer stack.Close()
+
+	srv, err := opsapi.NewServer(opsapi.ServerConfig{
+		ListenAddr: httpAddr,
+		Stack:      stack,
+		StaticDir:  webDist,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "start ops console HTTP server failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() { _ = srv.Close() }()
+
+	fmt.Printf("Sovereign Edge War-Room Console LIVE at %s (API: %s/api/v1/topology | SSE: %s/api/v1/events/stream)\n",
+		srv.URL(), srv.URL(), srv.URL())
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+	fmt.Println("\nShutting down Sovereign Edge War-Room Console cleanly...")
 }

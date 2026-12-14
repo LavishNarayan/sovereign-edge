@@ -99,8 +99,8 @@ max_payload: 2097152
 
 jetstream {
   store_dir: "%s"
-  max_mem: 67108864
-  max_file: 268435456
+  max_mem: 134217728
+  max_file: 1073741824
 }
 
 system_account: SYS

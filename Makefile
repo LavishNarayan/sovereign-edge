@@ -69,7 +69,12 @@ verify-phase5:
 	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzMerkleProofsAndAuditLog$$ -fuzztime=10s ./audit-ledger/pkg/service
 	@echo "[PASS] verify-phase5 completed cleanly."
 
-verify-phase6: test-go build-web
+verify-phase6:
+	cd web && npm run build
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -p 4 -count=1 ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./control-plane/pkg/opsapi
 	@echo "[PASS] verify-phase6 completed cleanly."
 
 verify-phase7: test-go test-rust build-web

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -374,6 +375,85 @@ func (l *Ledger) Close() error {
 		}
 	})
 	return l.closeErr
+}
+
+// IndexedAuditEntry pairs a persisted AuditEntry with its 0-based Merkle leaf index and 32-byte leaf hash.
+type IndexedAuditEntry struct {
+	LeafIndex   uint64                  `json:"leaf_index"`
+	LeafHashHex string                  `json:"leaf_hash_hex"`
+	Entry       *sovereignv1.AuditEntry `json:"entry"`
+}
+
+// ListRecentEntries returns up to limit most recent committed audit leaves in newest-first order.
+func (l *Ledger) ListRecentEntries(limit int) ([]IndexedAuditEntry, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	l.mu.RLock()
+	total := len(l.leafHashes)
+	if total == 0 {
+		l.mu.RUnlock()
+		return nil, nil
+	}
+	start := total - limit
+	if start < 0 {
+		start = 0
+	}
+	count := total - start
+	hashesCopy := make([][32]byte, count)
+	copy(hashesCopy, l.leafHashes[start:total])
+	l.mu.RUnlock()
+
+	out := make([]IndexedAuditEntry, 0, count)
+	err := l.db.View(func(tx *bolt.Tx) error {
+		bEntries := tx.Bucket(bucketEntries)
+		if bEntries == nil {
+			return nil
+		}
+		for idx := total - 1; idx >= start; idx-- {
+			var key [8]byte
+			binary.BigEndian.PutUint64(key[:], uint64(idx))
+			var parsed sovereignv1.AuditEntry
+			if raw := bEntries.Get(key[:]); len(raw) > 0 {
+				if uErr := proto.Unmarshal(raw, &parsed); uErr != nil {
+					return uErr
+				}
+			}
+			lh := hashesCopy[idx-start]
+			out = append(out, IndexedAuditEntry{
+				LeafIndex:   uint64(idx),
+				LeafHashHex: hex.EncodeToString(lh[:]),
+				Entry:       &parsed,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SnapshotToFile writes a consistent point-in-time bbolt snapshot of the live ledger to dstPath
+// without blocking writers after the read transaction completes or touching the live database file.
+func (l *Ledger) SnapshotToFile(dstPath string) error {
+	f, err := os.OpenFile(dstPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("create ledger snapshot %s: %w", dstPath, err)
+	}
+	writeErr := l.db.View(func(tx *bolt.Tx) error {
+		_, err := tx.WriteTo(f)
+		return err
+	})
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // VerifyFile performs a complete standalone forensic verification of a persisted audit.bolt database:
