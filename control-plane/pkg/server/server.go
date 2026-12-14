@@ -6,15 +6,19 @@ package server
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	auditservice "github.com/LavishNarayan/sovereign-edge/audit-ledger/pkg/service"
+	auditstore "github.com/LavishNarayan/sovereign-edge/audit-ledger/pkg/store"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/attest"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/kms"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/pki"
@@ -22,6 +26,7 @@ import (
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/raftcluster"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/region"
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
+	"github.com/LavishNarayan/sovereign-edge/telemetry-spine/pkg/observability"
 	"github.com/hashicorp/raft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -43,14 +48,19 @@ type Config struct {
 	PKI               *pki.Authority
 	PolicySigner      *policy.Signer              // Shared across cluster replicas; auto-generated if nil
 	RegionalKMS       map[string]*kms.RegionalKMS // Isolated per-region KMS instances keyed by region
-	ListenAddr        string                      // e.g., "127.0.0.1:0"
+	AuditLedger       *auditstore.Ledger          // Optional pre-opened RFC 6962 Merkle Audit Ledger
+	AuditDBPath       string                      // Optional bbolt path to open an RFC 6962 Merkle Audit Ledger
+	Metrics           *observability.Metrics      // Auto-initialized if nil
+	MetricsListenAddr string                      // Optional HTTP bind address serving "/metrics" and "/healthz"
+	Tracing           *observability.TracingProvider
+	ListenAddr        string // e.g., "127.0.0.1:0"
 	ChallengeTTL      time.Duration
 	LeafCertTTL       time.Duration
 	ForwardToLeader   bool // When true, followers transparently forward mutating RPCs to the Raft leader
 	Clock             func() time.Time
 }
 
-// ControlPlaneServer serves IdentityService, PolicyService, and ControlPlaneAdminService over gRPC.
+// ControlPlaneServer serves IdentityService, PolicyService, AuditLedgerService, and ControlPlaneAdminService over gRPC.
 type ControlPlaneServer struct {
 	sovereignv1.UnimplementedIdentityServiceServer
 	sovereignv1.UnimplementedPolicyServiceServer
@@ -61,6 +71,12 @@ type ControlPlaneServer struct {
 	policySigner    *policy.Signer
 	policyEngine    *policy.Engine
 	regionalKMS     map[string]*kms.RegionalKMS
+	auditLedger     *auditstore.Ledger
+	ownsAuditLedger bool
+	auditService    *auditservice.AuditServer
+	metrics         *observability.Metrics
+	tracing         *observability.TracingProvider
+	ownsTracing     bool
 	challengeTTL    time.Duration
 	leafCertTTL     time.Duration
 	forwardToLeader atomic.Bool
@@ -68,6 +84,8 @@ type ControlPlaneServer struct {
 
 	grpcServer *grpc.Server
 	listener   net.Listener
+	httpServer *http.Server
+	httpLn     net.Listener
 
 	connsMu   sync.Mutex
 	peerConns map[string]*grpc.ClientConn
@@ -123,25 +141,71 @@ func New(cfg Config) (*ControlPlaneServer, error) {
 		kmsMap[reg] = inst
 	}
 
+	metrics := cfg.Metrics
+	if metrics == nil {
+		metrics = observability.NewMetrics()
+	}
+	tracing := cfg.Tracing
+	ownsTracing := false
+	if tracing == nil {
+		tracing = observability.NewTracingProvider("sovereign-control-plane")
+		ownsTracing = true
+	}
+
+	ledger := cfg.AuditLedger
+	ownsLedger := false
+	if ledger == nil && cfg.AuditDBPath != "" {
+		ledger, err = auditstore.Open(auditstore.Config{
+			DBPath: cfg.AuditDBPath,
+			OnAppend: func(treeSize uint64) {
+				metrics.MerkleTreeSize.Set(float64(treeSize))
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("open audit ledger %s: %w", cfg.AuditDBPath, err)
+		}
+		ownsLedger = true
+	}
+	var auditSrv *auditservice.AuditServer
+	if ledger != nil {
+		metrics.MerkleTreeSize.Set(float64(ledger.TreeSize()))
+		auditSrv = auditservice.NewAuditServer(ledger)
+		auditSrv.SetOnAppend(func(treeSize uint64) {
+			metrics.MerkleTreeSize.Set(float64(treeSize))
+		})
+	}
+
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
+		if ownsLedger && ledger != nil {
+			_ = ledger.Close()
+		}
 		return nil, fmt.Errorf("listen control-plane gRPC %s: %w", listenAddr, err)
 	}
 	cfg.RaftNode.SetGRPCAddr(ln.Addr().String())
 
-	grpcSrv := grpc.NewServer()
+	grpcSrv := grpc.NewServer(
+		grpc.UnaryInterceptor(tracing.UnaryServerInterceptor()),
+		grpc.StreamInterceptor(tracing.StreamServerInterceptor()),
+	)
 	s := &ControlPlaneServer{
-		raftNode:     cfg.RaftNode,
-		pki:          cfg.PKI,
-		policySigner: polSigner,
-		policyEngine: polEngine,
-		regionalKMS:  kmsMap,
-		challengeTTL: chalTTL,
-		leafCertTTL:  leafTTL,
-		clock:        clockFn,
-		grpcServer:   grpcSrv,
-		listener:     ln,
-		peerConns:    make(map[string]*grpc.ClientConn),
+		raftNode:        cfg.RaftNode,
+		pki:             cfg.PKI,
+		policySigner:    polSigner,
+		policyEngine:    polEngine,
+		regionalKMS:     kmsMap,
+		auditLedger:     ledger,
+		ownsAuditLedger: ownsLedger,
+		auditService:    auditSrv,
+		metrics:         metrics,
+		tracing:         tracing,
+		ownsTracing:     ownsTracing,
+		challengeTTL:    chalTTL,
+		leafCertTTL:     leafTTL,
+		clock:           clockFn,
+		grpcServer:      grpcSrv,
+		listener:        ln,
+		peerConns:       make(map[string]*grpc.ClientConn),
 	}
 	s.forwardToLeader.Store(cfg.ForwardToLeader)
 
@@ -160,6 +224,39 @@ func New(cfg Config) (*ControlPlaneServer, error) {
 	sovereignv1.RegisterIdentityServiceServer(grpcSrv, s)
 	sovereignv1.RegisterPolicyServiceServer(grpcSrv, s)
 	sovereignv1.RegisterControlPlaneAdminServiceServer(grpcSrv, s)
+	if auditSrv != nil {
+		sovereignv1.RegisterAuditLedgerServiceServer(grpcSrv, auditSrv)
+	}
+
+	if cfg.MetricsListenAddr != "" {
+		hLn, hErr := net.Listen("tcp", cfg.MetricsListenAddr)
+		if hErr != nil {
+			_ = ln.Close()
+			if ownsLedger && ledger != nil {
+				_ = ledger.Close()
+			}
+			return nil, fmt.Errorf("listen control-plane metrics HTTP %s: %w", cfg.MetricsListenAddr, hErr)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", metrics.Handler())
+		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":  "alive",
+				"node_id": cfg.RaftNode.NodeID(),
+				"leader":  cfg.RaftNode.IsLeader(),
+			})
+		})
+		s.httpLn = hLn
+		s.httpServer = &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 3 * time.Second,
+		}
+		go func() {
+			_ = s.httpServer.Serve(hLn)
+		}()
+	}
 
 	go func() {
 		_ = grpcSrv.Serve(ln)
@@ -173,10 +270,32 @@ func (s *ControlPlaneServer) Addr() string {
 	return s.listener.Addr().String()
 }
 
-// Close gracefully stops the gRPC server, closes peer forwarding channels, and shuts down the Raft node.
+// MetricsAddr returns the bound HTTP /metrics address, or empty string if disabled.
+func (s *ControlPlaneServer) MetricsAddr() string {
+	if s.httpLn == nil {
+		return ""
+	}
+	return s.httpLn.Addr().String()
+}
+
+// AuditLedger returns the bound RFC 6962 Merkle Audit Ledger, or nil if unconfigured.
+func (s *ControlPlaneServer) AuditLedger() *auditstore.Ledger { return s.auditLedger }
+
+// Metrics exposes the server's Prometheus metrics registry.
+func (s *ControlPlaneServer) Metrics() *observability.Metrics { return s.metrics }
+
+// Tracing exposes the server's OpenTelemetry TracingProvider.
+func (s *ControlPlaneServer) Tracing() *observability.TracingProvider { return s.tracing }
+
+// Close gracefully stops the HTTP/gRPC servers, closes peer forwarding channels, closes owned BoltDB audit ledger, and shuts down Raft.
 func (s *ControlPlaneServer) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
+		if s.httpServer != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = s.httpServer.Shutdown(ctx)
+			cancel()
+		}
 		s.grpcServer.Stop()
 		_ = s.listener.Close()
 
@@ -187,7 +306,17 @@ func (s *ControlPlaneServer) Close() error {
 		}
 		s.connsMu.Unlock()
 
-		closeErr = s.raftNode.Close()
+		if s.ownsTracing && s.tracing != nil {
+			_ = s.tracing.Shutdown(context.Background())
+		}
+		if s.ownsAuditLedger && s.auditLedger != nil {
+			if lErr := s.auditLedger.Close(); lErr != nil {
+				closeErr = lErr
+			}
+		}
+		if rErr := s.raftNode.Close(); rErr != nil && closeErr == nil {
+			closeErr = rErr
+		}
 	})
 	return closeErr
 }
@@ -314,6 +443,18 @@ func (s *ControlPlaneServer) AttestNode(ctx context.Context, req *sovereignv1.At
 		return nil, mapDomainError(err)
 	}
 
+	s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: now.UnixMilli(),
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_NODE_ATTESTED,
+		ActorSpiffeId:   bundle.SPIFFEID,
+		SubjectNodeId:   req.GetNodeId(),
+		SourceRegion:    req.GetRegion(),
+		TargetRegion:    req.GetRegion(),
+		Decision:        "ALLOW_ATTESTATION",
+		RevocationEpoch: res.RevocationEpoch,
+		Details:         "serial=" + bundle.SerialHex,
+	})
+
 	return &sovereignv1.AttestNodeResponse{
 		Identity: toProtoIssuedIdentity(bundle, res.RevocationEpoch),
 	}, nil
@@ -374,6 +515,18 @@ func (s *ControlPlaneServer) RenewIdentity(ctx context.Context, req *sovereignv1
 		return nil, mapDomainError(err)
 	}
 
+	s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: now.UnixMilli(),
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_CERT_RENEWED,
+		ActorSpiffeId:   parsed.Raw,
+		SubjectNodeId:   parsed.NodeID,
+		SourceRegion:    parsed.Region,
+		TargetRegion:    parsed.Region,
+		Decision:        "ALLOW_CERT_ROTATION",
+		RevocationEpoch: res.RevocationEpoch,
+		Details:         fmt.Sprintf("prev_serial=%s new_serial=%s", req.GetCurrentSerialHex(), bundle.SerialHex),
+	})
+
 	return &sovereignv1.RenewIdentityResponse{
 		Identity: toProtoIssuedIdentity(bundle, res.RevocationEpoch),
 	}, nil
@@ -430,6 +583,18 @@ func (s *ControlPlaneServer) RevokeIdentity(ctx context.Context, req *sovereignv
 		}
 		return nil, mapDomainError(err)
 	}
+
+	s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: nowMs,
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_CERT_REVOKED,
+		ActorSpiffeId:   req.GetSpiffeId(),
+		SubjectNodeId:   nodeID,
+		SourceRegion:    reg,
+		TargetRegion:    reg,
+		Decision:        "REVOKE_IDENTITY",
+		RevocationEpoch: res.RevocationEpoch,
+		Details:         fmt.Sprintf("reason=%s serial=%s note=%s", req.GetReason().String(), req.GetCertSerialHex(), req.GetOperatorNote()),
+	})
 
 	return &sovereignv1.RevokeIdentityResponse{
 		RevocationEpoch: res.RevocationEpoch,
@@ -495,6 +660,15 @@ func (s *ControlPlaneServer) BatchRevoke(ctx context.Context, req *sovereignv1.B
 		return nil, mapDomainError(err)
 	}
 
+	s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: nowMs,
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_CERT_REVOKED,
+		SubjectNodeId:   fmt.Sprintf("batch(%d)", res.RevokedCount),
+		Decision:        "BATCH_REVOKE_STORM",
+		RevocationEpoch: res.RevocationEpoch,
+		Details:         fmt.Sprintf("revoked_count=%d", res.RevokedCount),
+	})
+
 	return &sovereignv1.BatchRevokeResponse{
 		LatestRevocationEpoch: res.RevocationEpoch,
 		RevokedCount:          res.RevokedCount,
@@ -553,9 +727,25 @@ func (s *ControlPlaneServer) QuarantineNode(ctx context.Context, req *sovereignv
 		return nil, mapDomainError(err)
 	}
 
+	if s.metrics != nil && reg != "" {
+		s.metrics.QuarantinedNodesTotal.WithLabelValues(reg).Inc()
+	}
+	auditIdx := s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: nowMs,
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_NODE_QUARANTINED,
+		ActorSpiffeId:   req.GetSpiffeId(),
+		SubjectNodeId:   nodeID,
+		SourceRegion:    reg,
+		TargetRegion:    reg,
+		Decision:        "QUARANTINE_NODE",
+		RevocationEpoch: res.RevocationEpoch,
+		Details:         fmt.Sprintf("gateway=%s reason=%s", req.GetDetectedByGatewayId(), req.GetViolationReason()),
+	})
+
 	return &sovereignv1.QuarantineNodeResponse{
 		Quarantined:     true,
 		RevocationEpoch: res.RevocationEpoch,
+		AuditLeafIndex:  auditIdx,
 	}, nil
 }
 
@@ -644,6 +834,11 @@ func (s *ControlPlaneServer) GetClusterOverview(ctx context.Context, _ *sovereig
 		regStatuses = append(regStatuses, regionMap[r])
 	}
 
+	var latestSTH *sovereignv1.SignedTreeHead
+	if s.auditLedger != nil {
+		latestSTH = s.auditLedger.LatestSTH()
+	}
+
 	return &sovereignv1.GetClusterOverviewResponse{
 		RaftTerm:        term,
 		RaftCommitIndex: commitIdx,
@@ -653,6 +848,7 @@ func (s *ControlPlaneServer) GetClusterOverview(ctx context.Context, _ *sovereig
 		RevocationEpoch: revEpoch,
 		Regions:         regStatuses,
 		Nodes:           nodeSummaries,
+		LatestSth:       latestSTH,
 	}, nil
 }
 
@@ -712,14 +908,27 @@ func (s *ControlPlaneServer) PublishPolicyBundle(ctx context.Context, req *sover
 		return nil, mapDomainError(err)
 	}
 
+	auditIdx := s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: nowNs / 1_000_000,
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_POLICY_PUBLISHED,
+		Decision:        "PUBLISH_POLICY_BUNDLE",
+		PolicyVersion:   nextVersion,
+		Details:         fmt.Sprintf("bundle_id=%s rules=%d author=%s", bundleID, len(req.GetRules()), req.GetAuthor()),
+	})
+
 	return &sovereignv1.PublishPolicyBundleResponse{
-		Bundle: bundle,
+		Bundle:         bundle,
+		AuditLeafIndex: auditIdx,
 	}, nil
 }
 
 // EvaluatePolicy runs lock-free sub-millisecond evaluation against the replica's active compiled policy.
 func (s *ControlPlaneServer) EvaluatePolicy(_ context.Context, req *sovereignv1.EvaluatePolicyRequest) (*sovereignv1.EvaluatePolicyResponse, error) {
-	return s.policyEngine.EvaluateProto(req), nil
+	resp := s.policyEngine.EvaluateProto(req)
+	if s.metrics != nil && resp != nil {
+		s.metrics.PolicyEvalDurationSeconds.Observe(float64(resp.GetEvalDurationNs()) / 1e9)
+	}
+	return resp, nil
 }
 
 // StreamPolicyBundles streams signed immutable PolicyBundles to regional gateways in real time.
@@ -792,11 +1001,22 @@ func (s *ControlPlaneServer) ShredTenantKeys(ctx context.Context, req *sovereign
 		return nil, mapDomainError(err)
 	}
 
+	auditIdx := s.appendAudit(ctx, &sovereignv1.AuditEntry{
+		TimestampUnixMs: tomb.ShreddedAtUnixMs,
+		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_TENANT_CRYPTO_SHREDDED,
+		SubjectNodeId:   req.GetTenantId(),
+		SourceRegion:    req.GetRegion(),
+		TargetRegion:    req.GetRegion(),
+		Decision:        "CRYPTO_SHRED_TENANT_KEYS",
+		Details:         fmt.Sprintf("destroyed_deks=%d tombstone=%s requested_by=%s reason=%s", tomb.DestroyedDEKCount, tomb.TombstoneHashHex, req.GetRequestedBy(), req.GetReason()),
+	})
+
 	return &sovereignv1.ShredTenantKeysResponse{
 		Shredded:          true,
 		DestroyedDekCount: tomb.DestroyedDEKCount,
 		ShreddedAtUnixMs:  tomb.ShreddedAtUnixMs,
 		TombstoneHashHex:  tomb.TombstoneHashHex,
+		AuditLeafIndex:    auditIdx,
 	}, nil
 }
 
@@ -863,12 +1083,36 @@ func (s *ControlPlaneServer) getOrDialPeer(peerID, addr string) (*grpc.ClientCon
 	if cc, ok := s.peerConns[peerID]; ok {
 		return cc, nil
 	}
-	cc, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	dialOpts := []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	if s.tracing != nil {
+		dialOpts = append(dialOpts, grpc.WithUnaryInterceptor(s.tracing.UnaryClientInterceptor()))
+	}
+	cc, err := grpc.NewClient(addr, dialOpts...)
 	if err != nil {
 		return nil, err
 	}
 	s.peerConns[peerID] = cc
 	return cc, nil
+}
+
+func (s *ControlPlaneServer) appendAudit(ctx context.Context, entry *sovereignv1.AuditEntry) uint64 {
+	if s.auditLedger == nil || entry == nil {
+		return 0
+	}
+	if entry.Metadata == nil {
+		entry.Metadata = make(map[string]string, 2)
+	}
+	entry.Metadata["raft_leader_id"] = s.raftNode.NodeID()
+	if traceID := observability.TraceIDFromContext(ctx); traceID != "" {
+		entry.Metadata["trace_id"] = traceID
+	}
+	idx, _, sth, err := s.auditLedger.Append(entry)
+	if err == nil && s.metrics != nil && sth != nil {
+		s.metrics.MerkleTreeSize.Set(float64(sth.GetTreeSize()))
+	}
+	return idx
 }
 
 func (s *ControlPlaneServer) withForwardHeader(ctx context.Context) context.Context {

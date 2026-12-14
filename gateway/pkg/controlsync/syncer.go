@@ -294,14 +294,15 @@ func (tl *TrackedListener) Accept() (net.Conn, error) {
 
 // SyncerConfig configures live Control Plane streaming synchronization.
 type SyncerConfig struct {
-	GatewayID        string
-	Region           string
-	ControlPlaneAddr string
-	DialOpts         []grpc.DialOption
-	PolicyEngine     *policy.Engine
-	Revocations      *RevocationMirror
-	Sessions         *SessionRegistry
-	OnSevered        func(entry *sovereignv1.AuditEntry)
+	GatewayID               string
+	Region                  string
+	ControlPlaneAddr        string
+	DialOpts                []grpc.DialOption
+	PolicyEngine            *policy.Engine
+	Revocations             *RevocationMirror
+	Sessions                *SessionRegistry
+	OnSevered               func(entry *sovereignv1.AuditEntry)
+	OnRevocationConvergence func(latencyMs float64)
 }
 
 // Syncer maintains resilient gRPC streams to the Control Plane for revocations and signed policy bundles.
@@ -438,13 +439,21 @@ func (s *Syncer) runRevocationLoop(ctx context.Context) {
 			}
 			s.revocationSynced.Store(true)
 
-			if s.cfg.Sessions != nil {
-				for _, entry := range delta.GetEntries() {
+			nowMs := time.Now().UTC().UnixMilli()
+			for _, entry := range delta.GetEntries() {
+				if s.cfg.OnRevocationConvergence != nil && entry.GetRevokedAtUnixMs() > 0 {
+					latMs := float64(nowMs - entry.GetRevokedAtUnixMs())
+					if latMs < 0.05 {
+						latMs = 0.05
+					}
+					s.cfg.OnRevocationConvergence(latMs)
+				}
+				if s.cfg.Sessions != nil {
 					reason := fmt.Sprintf("certificate revoked at epoch %d (%s)", entry.GetEpoch(), entry.GetReason().String())
 					severed := s.cfg.Sessions.SeverByIdentity(entry.GetNodeId(), entry.GetSpiffeId(), entry.GetCertSerialHex(), reason)
 					if severed > 0 && s.cfg.OnSevered != nil {
 						s.cfg.OnSevered(&sovereignv1.AuditEntry{
-							TimestampUnixMs: time.Now().UTC().UnixMilli(),
+							TimestampUnixMs: nowMs,
 							EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_CERT_REVOKED,
 							ActorSpiffeId:   entry.GetSpiffeId(),
 							SubjectNodeId:   entry.GetNodeId(),

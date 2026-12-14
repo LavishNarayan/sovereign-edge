@@ -1,0 +1,28 @@
+<clickhouse>
+    <!-- Sovereign Edge Workstation-Safe Low-Memory ClickHouse Profile (<512 MiB ceiling) -->
+    <!-- Enables multi-region Docker stacks to run comfortably on a 16 GB RAM host. -->
+    <max_server_memory_usage>536870912</max_server_memory_usage>
+    <max_memory_usage_for_all_queries>335544320</max_memory_usage_for_all_queries>
+    <mark_cache_size>33554432</mark_cache_size>
+    <uncompressed_cache_size>16777216</uncompressed_cache_size>
+    <compiled_expression_cache_size>8388608</compiled_expression_cache_size>
+
+    <max_concurrent_queries>16</max_concurrent_queries>
+    <background_pool_size>2</background_pool_size>
+    <background_schedule_pool_size>2</background_schedule_pool_size>
+    <background_merges_mutations_concurrency_ratio>1</background_merges_mutations_concurrency_ratio>
+
+    <merge_tree>
+        <max_bytes_to_merge_at_max_space_in_pool>134217728</max_bytes_to_merge_at_max_space_in_pool>
+        <merge_max_block_size>2048</merge_max_block_size>
+    </merge_tree>
+
+    <!-- Disable write-heavy internal diagnostic log tables to minimize RAM & IOPS overhead -->
+    <opentelemetry_span_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <processor_profile_log remove="1"/>
+    <trace_log remove="1"/>
+    <metric_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <part_log remove="1"/>
+</clickhouse>

@@ -59,7 +59,14 @@ verify-phase4:
 	rm -f sovereign-devstack sovereign-devstack.exe
 	@echo "[PASS] verify-phase4 completed cleanly."
 
-verify-phase5: test-go
+verify-phase5:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go run ./audit-ledger/cmd/sovereign-audit
+	cd edge-agent && cargo clippy --all-targets -- -D warnings
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -p 4 -count=1 ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./audit-ledger/... ./telemetry-spine/...
+	CGO_ENABLED=$(CGO_ENABLED) go test -fuzz=^FuzzMerkleProofsAndAuditLog$$ -fuzztime=10s ./audit-ledger/pkg/service
 	@echo "[PASS] verify-phase5 completed cleanly."
 
 verify-phase6: test-go build-web

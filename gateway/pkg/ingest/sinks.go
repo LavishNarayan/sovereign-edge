@@ -3,8 +3,12 @@ package ingest
 import (
 	"context"
 	"sync"
+	"time"
 
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
+	"github.com/LavishNarayan/sovereign-edge/telemetry-spine/pkg/observability"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -100,4 +104,57 @@ func (a *MemoryAuditSink) Entries() []*sovereignv1.AuditEntry {
 		out[i] = proto.Clone(e).(*sovereignv1.AuditEntry)
 	}
 	return out
+}
+
+// GRPCAuditSink forwards structured security AuditEntry records to the Control Plane's
+// AuditLedgerService (RFC 6962 Merkle Transparency Log) over gRPC, optionally mirroring locally.
+type GRPCAuditSink struct {
+	conn   *grpc.ClientConn
+	client sovereignv1.AuditLedgerServiceClient
+	mirror AuditSink
+}
+
+// NewGRPCAuditSink dials the Control Plane AuditLedgerService endpoint.
+func NewGRPCAuditSink(controlPlaneAddr string, tracing *observability.TracingProvider, mirror AuditSink, extraDialOpts ...grpc.DialOption) (*GRPCAuditSink, error) {
+	opts := make([]grpc.DialOption, 0, len(extraDialOpts)+2)
+	if len(extraDialOpts) == 0 {
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	} else {
+		opts = append(opts, extraDialOpts...)
+	}
+	if tracing != nil {
+		opts = append(opts, grpc.WithUnaryInterceptor(tracing.UnaryClientInterceptor()))
+	}
+	cc, err := grpc.NewClient(controlPlaneAddr, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &GRPCAuditSink{
+		conn:   cc,
+		client: sovereignv1.NewAuditLedgerServiceClient(cc),
+		mirror: mirror,
+	}, nil
+}
+
+// RecordAudit mirrors locally (if configured) and commits entry to the Control Plane Merkle Audit Ledger.
+func (g *GRPCAuditSink) RecordAudit(entry *sovereignv1.AuditEntry) {
+	if entry == nil {
+		return
+	}
+	if g.mirror != nil {
+		g.mirror.RecordAudit(entry)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = g.client.AppendAuditEntry(ctx, &sovereignv1.AppendAuditEntryRequest{
+		Entry: proto.Clone(entry).(*sovereignv1.AuditEntry),
+	})
+}
+
+// Close closes the underlying Control Plane gRPC connection.
+func (g *GRPCAuditSink) Close() error {
+	if g == nil || g.conn == nil {
+		return nil
+	}
+	return g.conn.Close()
 }

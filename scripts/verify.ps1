@@ -235,6 +235,44 @@ try {
             }
         }
 
+        "phase5" {
+            $auditBin = Join-Path $env:TEMP "sovereign-audit-phase5.exe"
+            try {
+                Invoke-Step "Go Vet, Build, sovereign-audit CLI Build & Rust traceparent Lint" {
+                    go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                    go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                    go build -o $auditBin ./audit-ledger/cmd/sovereign-audit
+                    if ($LASTEXITCODE -ne 0) { throw "build sovereign-audit failed" }
+                    & $auditBin; if ($LASTEXITCODE -ne 0) { throw "sovereign-audit check failed" }
+                    $env:SOVEREIGN_AUDIT_BIN = $auditBin
+                    Push-Location "edge-agent"
+                    try {
+                        cargo clippy --all-targets -- -D warnings
+                        if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                Invoke-Step "Phase 5 Full Monorepo Race-Detector Suite (go test -race ./...)" {
+                    go test -race -p 4 -count=1 ./...
+                    if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+                }
+
+                Invoke-Step "Phase 5 Verbose Audit Ledger & Telemetry Spine Suite (RFC 6962 Merkle 1..64, Single-Bit CLI Tamper, NATS Multi-Account Isolation, ClickHouse Rollup, /metrics & W3C OTel)" {
+                    go test -race -v -count=1 ./audit-ledger/... ./telemetry-spine/...
+                    if ($LASTEXITCODE -ne 0) { throw "phase5 verbose suite failed" }
+                }
+
+                Invoke-Step "Phase 5 Fuzz Testing (FuzzMerkleProofsAndAuditLog - 10s)" {
+                    go test -fuzz=^FuzzMerkleProofsAndAuditLog$ -fuzztime=10s ./audit-ledger/pkg/service
+                    if ($LASTEXITCODE -ne 0) { throw "merkle fuzz test failed" }
+                }
+            } finally {
+                Remove-Item -Force $auditBin -ErrorAction SilentlyContinue
+            }
+        }
+
         default {
             Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
                 go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }

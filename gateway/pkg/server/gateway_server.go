@@ -26,6 +26,7 @@ import (
 	"github.com/LavishNarayan/sovereign-edge/gateway/pkg/ingest"
 	"github.com/LavishNarayan/sovereign-edge/gateway/pkg/tlsguard"
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
+	"github.com/LavishNarayan/sovereign-edge/telemetry-spine/pkg/observability"
 	"google.golang.org/grpc"
 )
 
@@ -50,6 +51,8 @@ type Config struct {
 	MaxRecvMsgSize          int
 	EnvelopeSink            ingest.EnvelopeSink
 	AuditSink               ingest.AuditSink
+	Metrics                 *observability.Metrics
+	Tracing                 *observability.TracingProvider
 }
 
 type accessBridge struct {
@@ -86,6 +89,9 @@ type GatewayServer struct {
 	ingestor     *ingest.Ingestor
 	envSink      ingest.EnvelopeSink
 	auditSink    ingest.AuditSink
+	metrics      *observability.Metrics
+	tracing      *observability.TracingProvider
+	ownsTracing  bool
 
 	grpcServer *grpc.Server
 	grpcLn     net.Listener
@@ -127,6 +133,17 @@ func New(cfg Config) (*GatewayServer, error) {
 		}
 	}
 
+	metrics := cfg.Metrics
+	if metrics == nil {
+		metrics = observability.NewMetrics()
+	}
+	tracing := cfg.Tracing
+	ownsTracing := false
+	if tracing == nil {
+		tracing = observability.NewTracingProvider("sovereign-gateway-" + cfg.Region)
+		ownsTracing = true
+	}
+
 	envSink := cfg.EnvelopeSink
 	if envSink == nil {
 		envSink = ingest.NewMemoryEnvelopeSink()
@@ -136,6 +153,16 @@ func New(cfg Config) (*GatewayServer, error) {
 		audSink = ingest.NewMemoryAuditSink()
 	}
 	recordAudit := func(e *sovereignv1.AuditEntry) {
+		if e != nil {
+			switch e.GetEventType() {
+			case sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_NODE_QUARANTINED:
+				metrics.QuarantinedNodesTotal.WithLabelValues(cfg.Region).Inc()
+			case sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_GEO_CLAIM_REJECTED:
+				metrics.ExfiltrationBlocked.WithLabelValues(cfg.Region, "geo_claim_rejected").Inc()
+			case sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_MTLS_HANDSHAKE_REJECTED:
+				metrics.ExfiltrationBlocked.WithLabelValues(cfg.Region, "mtls_handshake_rejected").Inc()
+			}
+		}
 		audSink.RecordAudit(e)
 	}
 
@@ -153,6 +180,9 @@ func New(cfg Config) (*GatewayServer, error) {
 			Revocations:      revMirror,
 			Sessions:         sessions,
 			OnSevered:        recordAudit,
+			OnRevocationConvergence: func(latencyMs float64) {
+				metrics.RevocationConvergenceMs.Observe(latencyMs)
+			},
 		})
 		if err != nil {
 			return nil, err
@@ -215,6 +245,8 @@ func New(cfg Config) (*GatewayServer, error) {
 		DecompressLimits: cfg.DecompressLimits,
 		EnvelopeSink:     envSink,
 		AuditSink:        audSink,
+		Metrics:          metrics,
+		Tracing:          tracing,
 	})
 	if err != nil {
 		if syncer != nil {
@@ -240,6 +272,8 @@ func New(cfg Config) (*GatewayServer, error) {
 	grpcSrv := grpc.NewServer(
 		grpc.Creds(guard.TransportCredentials()),
 		grpc.MaxRecvMsgSize(maxRecv),
+		grpc.UnaryInterceptor(tracing.UnaryServerInterceptor()),
+		grpc.StreamInterceptor(tracing.StreamServerInterceptor()),
 	)
 	sovereignv1.RegisterTelemetryIngressServiceServer(grpcSrv, ingestor)
 
@@ -257,6 +291,9 @@ func New(cfg Config) (*GatewayServer, error) {
 		ingestor:     ingestor,
 		envSink:      envSink,
 		auditSink:    audSink,
+		metrics:      metrics,
+		tracing:      tracing,
+		ownsTracing:  ownsTracing,
 		grpcServer:   grpcSrv,
 		grpcLn:       trackedLn,
 	}
@@ -273,6 +310,7 @@ func New(cfg Config) (*GatewayServer, error) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", gw.handleHealthz)
 		mux.HandleFunc("/readyz", gw.handleReadyz)
+		mux.Handle("/metrics", metrics.Handler())
 		gw.httpLn = hLn
 		gw.httpServer = &http.Server{
 			Handler:           mux,
@@ -321,6 +359,12 @@ func (g *GatewayServer) Quarantine() *geoverify.QuarantineManager { return g.qua
 
 // PolicyEngine exposes the lock-free compiled geo-fence policy engine.
 func (g *GatewayServer) PolicyEngine() *policy.Engine { return g.policyEngine }
+
+// Metrics exposes the gateway's Prometheus metrics registry.
+func (g *GatewayServer) Metrics() *observability.Metrics { return g.metrics }
+
+// Tracing exposes the gateway's OpenTelemetry TracingProvider.
+func (g *GatewayServer) Tracing() *observability.TracingProvider { return g.tracing }
 
 // IsReady reports whether TLS credentials, Control Plane revocation baseline, and active policy bundle are ready.
 func (g *GatewayServer) IsReady() bool {
@@ -396,6 +440,9 @@ func (g *GatewayServer) Close() error {
 		}
 		if g.grpcLn != nil {
 			_ = g.grpcLn.Close()
+		}
+		if g.ownsTracing && g.tracing != nil {
+			_ = g.tracing.Shutdown(context.Background())
 		}
 	})
 	return closeErr

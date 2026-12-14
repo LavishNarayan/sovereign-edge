@@ -20,7 +20,9 @@ func main() {
 	nodeID := flag.String("node-id", envOrDefault("SOVEREIGN_CONTROL_NODE_ID", "cp-node-1"), "Raft server ID")
 	raftAddr := flag.String("raft-addr", envOrDefault("SOVEREIGN_RAFT_ADDR", "127.0.0.1:17000"), "Raft TCP bind address")
 	grpcAddr := flag.String("grpc-addr", envOrDefault("SOVEREIGN_GRPC_ADDR", "127.0.0.1:18000"), "gRPC bind address")
+	metricsAddr := flag.String("metrics-addr", envOrDefault("SOVEREIGN_METRICS_ADDR", ""), "Optional HTTP /metrics & /healthz bind address")
 	dataDir := flag.String("data-dir", envOrDefault("SOVEREIGN_DATA_DIR", ""), "BoltDB and snapshot directory")
+	auditDB := flag.String("audit-db", envOrDefault("SOVEREIGN_AUDIT_DB", ""), "Optional bbolt path for RFC 6962 Merkle Transparency Ledger")
 	bootstrap := flag.Bool("bootstrap", true, "Bootstrap single-node Raft quorum when starting standalone")
 	dryRun := flag.Bool("check-config", false, "Validate PKI bootstrap and exit immediately")
 	flag.Parse()
@@ -52,11 +54,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	auditPath := *auditDB
+	if auditPath == "" {
+		auditPath = filepath.Join(dir, "audit-merkle.bolt")
+	}
+
 	srv, err := server.New(server.Config{
-		RaftNode:        rNode,
-		PKI:             authority,
-		ListenAddr:      *grpcAddr,
-		ForwardToLeader: true,
+		RaftNode:          rNode,
+		PKI:               authority,
+		AuditDBPath:       auditPath,
+		MetricsListenAddr: *metricsAddr,
+		ListenAddr:        *grpcAddr,
+		ForwardToLeader:   true,
 	})
 	if err != nil {
 		_ = rNode.Close()

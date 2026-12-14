@@ -16,6 +16,9 @@ import (
 	"github.com/LavishNarayan/sovereign-edge/gateway/pkg/geoverify"
 	"github.com/LavishNarayan/sovereign-edge/gateway/pkg/tlsguard"
 	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
+	"github.com/LavishNarayan/sovereign-edge/telemetry-spine/pkg/observability"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -37,6 +40,8 @@ type Config struct {
 	DecompressLimits DecompressLimits
 	EnvelopeSink     EnvelopeSink
 	AuditSink        AuditSink
+	Metrics          *observability.Metrics
+	Tracing          *observability.TracingProvider
 }
 
 type nodeCursorState struct {
@@ -60,6 +65,8 @@ type Ingestor struct {
 	decompLim   DecompressLimits
 	envSink     EnvelopeSink
 	auditSink   AuditSink
+	metrics     *observability.Metrics
+	tracing     *observability.TracingProvider
 
 	cursorMu sync.Mutex
 	cursors  map[string]*nodeCursorState
@@ -100,6 +107,8 @@ func New(cfg Config) (*Ingestor, error) {
 		decompLim:   cfg.DecompressLimits.withDefaults(),
 		envSink:     cfg.EnvelopeSink,
 		auditSink:   cfg.AuditSink,
+		metrics:     cfg.Metrics,
+		tracing:     cfg.Tracing,
 		cursors:     make(map[string]*nodeCursorState),
 	}, nil
 }
@@ -235,6 +244,17 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 		return nil, status.Error(codes.InvalidArgument, "nil TelemetryBatch")
 	}
 
+	if ing.tracing != nil {
+		var span trace.Span
+		ctx, span = ing.tracing.Tracer.Start(ctx, "gateway.ingest_batch",
+			trace.WithAttributes(
+				attribute.String("sovereign.region", ing.region),
+				attribute.String("sovereign.batch_id", batch.GetBatchId()),
+			),
+		)
+		defer span.End()
+	}
+
 	// 1. Live revocation & quarantine check per batch
 	if err := ing.checkIdentityActive(peerID); err != nil {
 		return nil, err
@@ -246,6 +266,9 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 	// 2. Enforce batch source_region & SPIFFE consistency against authenticated mTLS identity
 	if batch.GetSourceRegion() != "" && batch.GetSourceRegion() != peerID.Region {
 		reason := fmt.Sprintf("spoofed batch source_region %q != mTLS region %q", batch.GetSourceRegion(), peerID.Region)
+		if ing.metrics != nil {
+			ing.metrics.ExfiltrationBlocked.WithLabelValues(ing.region, "spoofed_source_region").Inc()
+		}
 		if ing.quarantine != nil {
 			ing.quarantine.Quarantine(nodeID, spiffeRaw, peerID.Region, reason)
 		}
@@ -253,6 +276,9 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 	}
 	if batch.GetSpiffeId() != "" && batch.GetSpiffeId() != spiffeRaw {
 		reason := fmt.Sprintf("spoofed batch spiffe_id %q != mTLS spiffe_id %q", batch.GetSpiffeId(), spiffeRaw)
+		if ing.metrics != nil {
+			ing.metrics.ExfiltrationBlocked.WithLabelValues(ing.region, "spoofed_spiffe_id").Inc()
+		}
 		if ing.quarantine != nil {
 			ing.quarantine.Quarantine(nodeID, spiffeRaw, peerID.Region, reason)
 		}
@@ -268,7 +294,10 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 	events, byteLen, err := DecodeBatchEvents(batch, ing.decompLim)
 	if err != nil {
 		if errors.Is(err, ErrDecompressionBomb) || errors.Is(err, ErrCompressedTooLarge) {
-			ing.recordAudit(&sovereignv1.AuditEntry{
+			if ing.metrics != nil {
+				ing.metrics.ExfiltrationBlocked.WithLabelValues(ing.region, "decompression_bomb").Inc()
+			}
+			ing.recordAuditContext(ctx, &sovereignv1.AuditEntry{
 				TimestampUnixMs: startProc.UnixMilli(),
 				EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_EXFILTRATION_BLOCKED,
 				ActorSpiffeId:   spiffeRaw,
@@ -340,8 +369,11 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 		EvalTimestampUnixNs: startProc.UnixNano(),
 	})
 	totalPolicyNs += batchDec.EvalDurationNs
+	if ing.metrics != nil {
+		ing.metrics.PolicyEvalDurationSeconds.Observe(float64(batchDec.EvalDurationNs) / 1e9)
+	}
 
-	if err := ing.enforcePolicyDecision(peerID, targetReg, batchDec); err != nil {
+	if err := ing.enforcePolicyDecision(ctx, peerID, targetReg, batchDec); err != nil {
 		return nil, err
 	}
 
@@ -371,7 +403,10 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 				EvalTimestampUnixNs: startProc.UnixNano(),
 			})
 			totalPolicyNs += evDec.EvalDurationNs
-			if err := ing.enforcePolicyDecision(peerID, evDest, evDec); err != nil {
+			if ing.metrics != nil {
+				ing.metrics.PolicyEvalDurationSeconds.Observe(float64(evDec.EvalDurationNs) / 1e9)
+			}
+			if err := ing.enforcePolicyDecision(ctx, peerID, evDest, evDec); err != nil {
 				return nil, err
 			}
 		}
@@ -416,6 +451,10 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 		}
 	}
 
+	if ing.metrics != nil {
+		ing.metrics.TelemetryEventsIngested.WithLabelValues(ing.region, maxClass.String()).Add(float64(len(events)))
+	}
+
 	ackedSeq := ing.advanceCursor(nodeID, batch.GetIdempotencyKey(), lastSeq)
 
 	return &sovereignv1.TelemetryAck{
@@ -431,14 +470,22 @@ func (ing *Ingestor) processBatch(ctx context.Context, peerID *tlsguard.PeerIden
 	}, nil
 }
 
-func (ing *Ingestor) enforcePolicyDecision(peerID *tlsguard.PeerIdentity, targetReg string, dec policy.EvalDecision) error {
+func (ing *Ingestor) enforcePolicyDecision(ctx context.Context, peerID *tlsguard.PeerIdentity, targetReg string, dec policy.EvalDecision) error {
 	if dec.Effect == sovereignv1.PolicyEffect_POLICY_EFFECT_ALLOW {
 		return nil
 	}
 	nodeID := peerID.SPIFFE.NodeID
 	spiffeRaw := peerID.SPIFFE.Raw
 
-	ing.recordAudit(&sovereignv1.AuditEntry{
+	if ing.metrics != nil {
+		reasonLabel := dec.MatchedRuleID
+		if reasonLabel == "" {
+			reasonLabel = "policy_deny"
+		}
+		ing.metrics.ExfiltrationBlocked.WithLabelValues(ing.region, reasonLabel).Inc()
+	}
+
+	ing.recordAuditContext(ctx, &sovereignv1.AuditEntry{
 		TimestampUnixMs: time.Now().UTC().UnixMilli(),
 		EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_EXFILTRATION_BLOCKED,
 		ActorSpiffeId:   spiffeRaw,
@@ -525,10 +572,17 @@ func (ing *Ingestor) advanceCursor(nodeID, idempKey string, lastSeq uint64) uint
 	return st.lastAckedSeq
 }
 
-func (ing *Ingestor) recordAudit(entry *sovereignv1.AuditEntry) {
-	if ing.auditSink != nil {
-		ing.auditSink.RecordAudit(entry)
+func (ing *Ingestor) recordAuditContext(ctx context.Context, entry *sovereignv1.AuditEntry) {
+	if ing.auditSink == nil || entry == nil {
+		return
 	}
+	if traceID := observability.TraceIDFromContext(ctx); traceID != "" {
+		if entry.Metadata == nil {
+			entry.Metadata = make(map[string]string, 1)
+		}
+		entry.Metadata["trace_id"] = traceID
+	}
+	ing.auditSink.RecordAudit(entry)
 }
 
 func extractHostIP(addr net.Addr) string {

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rand::RngCore;
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
@@ -185,6 +186,7 @@ impl EdgeAgent {
 
         let creds = self.identity.current_credentials();
         let now_ns = unix_now_ns() as i64;
+        let (_, trace_id, span_id) = generate_w3c_traceparent();
 
         let mut evt = TelemetryEvent {
             event_id: String::new(),
@@ -201,8 +203,8 @@ impl EdgeAgent {
             dlp_findings: scan.findings,
             payload,
             attributes,
-            trace_id: String::new(),
-            span_id: String::new(),
+            trace_id,
+            span_id,
         };
 
         let assigned_seq = {
@@ -468,6 +470,10 @@ async fn open_live_gateway_stream(
     let geo_val = MetadataValue::try_from(creds.geo_token_header.as_str())
         .map_err(|e| AgentError::Identity(format!("invalid geo-token metadata header: {e}")))?;
     req.metadata_mut().insert(METADATA_KEY_GEO_TOKEN, geo_val);
+    let (traceparent, _, _) = generate_w3c_traceparent();
+    if let Ok(tp_val) = MetadataValue::try_from(traceparent.as_str()) {
+        req.metadata_mut().insert("traceparent", tp_val);
+    }
     creds.mark_geo_token_spent();
 
     let inbound = client.stream_telemetry(req).await?.into_inner();
@@ -476,6 +482,19 @@ async fn open_live_gateway_stream(
         tx,
         inbound,
     })
+}
+
+fn generate_w3c_traceparent() -> (String, String, String) {
+    let mut tb = [0u8; 16];
+    let mut sb = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut tb);
+    rand::rngs::OsRng.fill_bytes(&mut sb);
+    tb[0] |= 0x01;
+    sb[0] |= 0x01;
+    let trace_id = hex::encode(tb);
+    let span_id = hex::encode(sb);
+    let traceparent = format!("00-{trace_id}-{span_id}-01");
+    (traceparent, trace_id, span_id)
 }
 
 fn unix_now_ns() -> u64 {
