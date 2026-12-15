@@ -5,7 +5,7 @@ use std::env;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sovereign_edge_agent::aimd::{AimdConfig, AimdController};
 use sovereign_edge_agent::dlp::DlpClassifier;
@@ -25,6 +25,7 @@ struct CliArgs {
     gateway: String,
     wal_dir: PathBuf,
     self_check: bool,
+    bench: bool,
     emit_count: u64,
     emit_interval_ms: u64,
     drain_and_exit: bool,
@@ -44,6 +45,7 @@ impl CliArgs {
             .map(PathBuf::from)
             .unwrap_or_else(|_| env::temp_dir().join("sovereign-edge-wal"));
         let mut self_check = false;
+        let mut bench = false;
         let mut emit_count: u64 = env::var("SOVEREIGN_EMIT_COUNT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -61,6 +63,10 @@ impl CliArgs {
             match args[idx].as_str() {
                 "--self-check" => {
                     self_check = true;
+                    idx += 1;
+                }
+                "--bench" => {
+                    bench = true;
                     idx += 1;
                 }
                 "--drain-and-exit" => {
@@ -131,6 +137,7 @@ impl CliArgs {
             gateway,
             wal_dir,
             self_check,
+            bench,
             emit_count,
             emit_interval_ms: resolved_interval,
             drain_and_exit,
@@ -212,6 +219,113 @@ fn run_self_check(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_release_benchmarks() -> Result<(), String> {
+    init_tls13_crypto_provider();
+    let dlp = DlpClassifier::new();
+
+    // 1. Inline Sovereign DLP Pre-Classifier Benchmark (500,000 mixed regional telemetry payloads)
+    let samples: [&[u8]; 5] = [
+        b"svc=sepa-settlement account_iban=DE89370400440532013000 amount=4200.00",
+        b"svc=kyc-india aadhaar=499118665246 pan_card=ABCDE1234F status=verified",
+        b"svc=payroll-us taxpayer_ssn=123-45-6789 dept=federal-cloud",
+        b"svc=ci-runner token=AKIAIOSFODNN7EXAMPLE region=eu-central",
+        b"svc=gateway-edge metric=cpu_utilization_pct value=41.8 host=edge-node-07",
+    ];
+    let dlp_iters: usize = 500_000;
+    let mut total_bytes: usize = 0;
+    let mut upgraded_count: usize = 0;
+
+    let t_dlp = Instant::now();
+    for i in 0..dlp_iters {
+        let payload = samples[i % samples.len()];
+        total_bytes += payload.len();
+        let res = dlp.scan(payload, DataClassification::Public);
+        if res.upgraded {
+            upgraded_count += 1;
+        }
+    }
+    let dlp_secs = t_dlp.elapsed().as_secs_f64().max(1e-6);
+    let dlp_ev_per_sec = (dlp_iters as f64) / dlp_secs;
+    let dlp_mib_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / dlp_secs;
+
+    // 2. Crash-Safe Segmented CRC32C + Zstd Disk WAL Append & Recovery Drain Benchmark (100,000 events)
+    let wal_dir = env::temp_dir().join(format!("sovereign-rust-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wal_dir);
+
+    let batch_count: u64 = 400;
+    let batch_size: u64 = 250;
+    let total_wal_events = batch_count * batch_size;
+    let payload_template =
+        b"sovereign_edge_telemetry_frame_payload_region=eu-central_seq_ok_1234567890".to_vec();
+    let approx_raw_bytes = (total_wal_events as usize) * (payload_template.len() + 48);
+
+    let t_append = Instant::now();
+    {
+        let mut cfg = WalConfig::new(&wal_dir);
+        cfg.max_segment_bytes = 16 * 1024 * 1024;
+        cfg.max_disk_bytes = 128 * 1024 * 1024;
+        let mut wal = SegmentedWal::open(cfg).map_err(|e| format!("bench WAL open: {e}"))?;
+        let mut seq: u64 = 1;
+        for _ in 0..batch_count {
+            let mut batch = Vec::with_capacity(batch_size as usize);
+            for _ in 0..batch_size {
+                batch.push(TelemetryEvent {
+                    event_id: format!("b-{seq}"),
+                    sequence_no: seq,
+                    source_region: "eu-central".to_string(),
+                    destination_region: "eu-central".to_string(),
+                    classification: DataClassification::RestrictedPii as i32,
+                    payload: payload_template.clone(),
+                    ..Default::default()
+                });
+                seq += 1;
+            }
+            wal.append_events(&mut batch)
+                .map_err(|e| format!("bench WAL append: {e}"))?;
+        }
+        wal.close().map_err(|e| format!("bench WAL close: {e}"))?;
+    }
+    let append_secs = t_append.elapsed().as_secs_f64().max(1e-6);
+    let wal_append_ev_sec = (total_wal_events as f64) / append_secs;
+    let wal_append_mib_sec = (approx_raw_bytes as f64 / (1024.0 * 1024.0)) / append_secs;
+
+    let t_recover = Instant::now();
+    let mut drained_events: u64 = 0;
+    {
+        let mut cfg = WalConfig::new(&wal_dir);
+        cfg.max_segment_bytes = 16 * 1024 * 1024;
+        cfg.max_disk_bytes = 128 * 1024 * 1024;
+        let mut reopened = SegmentedWal::open(cfg).map_err(|e| format!("bench WAL reopen: {e}"))?;
+        while let Some(frame) = reopened
+            .drain_next_batch(512)
+            .map_err(|e| format!("bench WAL drain: {e}"))?
+        {
+            drained_events += frame.events.len() as u64;
+            reopened
+                .commit_ack(frame.last_seq_no)
+                .map_err(|e| format!("bench WAL ack: {e}"))?;
+        }
+        reopened
+            .close()
+            .map_err(|e| format!("bench WAL close 2: {e}"))?;
+    }
+    let recover_secs = t_recover.elapsed().as_secs_f64().max(1e-6);
+    let _ = std::fs::remove_dir_all(&wal_dir);
+
+    if drained_events != total_wal_events {
+        return Err(format!(
+            "WAL bench drained {drained_events} events, expected {total_wal_events}"
+        ));
+    }
+    let wal_drain_ev_sec = (drained_events as f64) / recover_secs;
+    let wal_drain_mib_sec = (approx_raw_bytes as f64 / (1024.0 * 1024.0)) / recover_secs;
+
+    println!(
+        "{{\"dlp_iters\":{dlp_iters},\"dlp_upgraded\":{upgraded_count},\"dlp_events_per_sec\":{dlp_ev_per_sec:.1},\"dlp_mib_per_sec\":{dlp_mib_per_sec:.2},\"wal_events\":{total_wal_events},\"wal_append_events_per_sec\":{wal_append_ev_sec:.1},\"wal_append_mib_per_sec\":{wal_append_mib_sec:.2},\"wal_recover_drain_events_per_sec\":{wal_drain_ev_sec:.1},\"wal_recover_drain_mib_per_sec\":{wal_drain_mib_sec:.2}}}"
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -235,7 +349,17 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("self-check failed: {err}");
-                ExitCode::from(1)
+                ExitCode::from(1);
+            }
+        };
+    }
+
+    if cli.bench {
+        return match run_release_benchmarks() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("benchmark failed: {err}");
+                ExitCode::from(1);
             }
         };
     }
@@ -319,7 +443,6 @@ async fn main() -> ExitCode {
         let _ = std::io::stdout().flush();
         return ExitCode::SUCCESS;
     } else {
-        // Continuous daemon mode (e.g., Docker Compose / Kubernetes DaemonSet)
         let mut interval =
             tokio::time::interval(Duration::from_millis(cli.emit_interval_ms.max(100)));
         loop {

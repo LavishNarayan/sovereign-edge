@@ -188,7 +188,12 @@ func CompressBatchEvents(events []*sovereignv1.TelemetryEvent) (compressed []byt
 		return nil, 0, 0, err
 	}
 	var buf bytes.Buffer
-	enc, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(
+		&buf,
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(1*1024*1024),
+	)
 	if err != nil {
 		return nil, 0, 0, err
 	}

@@ -213,3 +213,48 @@ func TestSignedTreeHeadEd25519Verification(t *testing.T) {
 		t.Fatalf("expected tampered root_hash rejection, got %v", err)
 	}
 }
+
+func BenchmarkMerkleVerifyInclusion1024(b *testing.B) {
+	const treeSize = 1024
+	leaves := make([][32]byte, treeSize)
+	for i := 0; i < treeSize; i++ {
+		leaves[i] = merkle.HashLeaf([]byte(fmt.Sprintf("bench-leaf-%04d", i)))
+	}
+	root := merkle.ComputeRootFromLeafHashes(leaves)
+	const targetIdx = 731
+	path, err := merkle.ProveInclusion(leaves, targetIdx, treeSize)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := merkle.VerifyInclusion(targetIdx, treeSize, leaves[targetIdx], root, path); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMerkleVerifyConsistency600To1024(b *testing.B) {
+	const treeSize = 1024
+	const firstSize = 600
+	leaves := make([][32]byte, treeSize)
+	for i := 0; i < treeSize; i++ {
+		leaves[i] = merkle.HashLeaf([]byte(fmt.Sprintf("bench-leaf-%04d", i)))
+	}
+	firstRoot := merkle.ComputeRootFromLeafHashes(leaves[:firstSize])
+	secondRoot := merkle.ComputeRootFromLeafHashes(leaves)
+	cPath, err := merkle.ProveConsistency(leaves, firstSize, treeSize)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := merkle.VerifyConsistency(firstSize, treeSize, firstRoot, secondRoot, cPath); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

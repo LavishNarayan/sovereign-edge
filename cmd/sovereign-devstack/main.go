@@ -59,9 +59,18 @@ func main() {
 	leafTTL := flag.Duration("leaf-ttl", 5*time.Minute, "Issued leaf certificate TTL")
 	dataDir := flag.String("data-dir", "", "Temporary data directory for Raft BoltDB")
 	demoConsole := flag.Bool("demo-console", false, "Boot full 3-node Raft + 3-region TLS 1.3 + NATS + Merkle War-Room Console on --http-addr")
+	selfCheck := flag.Bool("self-check", false, "Execute unified 7-invariant Zero-Trust architecture self-check (<15s) and exit")
 	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "HTTP bind address for --demo-console War-Room Console")
 	webDist := flag.String("web-dist", filepath.Join("web", "dist"), "Path to compiled web/dist frontend bundle for --demo-console")
 	flag.Parse()
+
+	if *selfCheck {
+		if err := runUnifiedSelfCheck(); err != nil {
+			fmt.Fprintf(os.Stderr, "sovereign-devstack SELF-CHECK FAILED: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if *demoConsole {
 		runDemoWarRoomConsole(*httpAddr, *webDist, *dataDir, *leafTTL)

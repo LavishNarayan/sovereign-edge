@@ -188,3 +188,32 @@ func TestDurableLedgerPersistenceAndSingleBitForensicTamperCLI(t *testing.T) {
 	t.Logf("Forensic single-bit tamper caught by sovereign-audit CLI: exit_code=%d tampered_leaf_index=%d expected_root=%s recomputed_root=%s",
 		exitErr.ExitCode(), report.TamperedLeafIndex, report.ExpectedRootHex[:16], report.RecomputedRootHex[:16])
 }
+
+func BenchmarkBoltLedgerAppend(b *testing.B) {
+	dbPath := filepath.Join(b.TempDir(), "bench-audit.bolt")
+	ledger, err := store.Open(store.Config{DBPath: dbPath})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = ledger.Close() }()
+
+	entry := &sovereignv1.AuditEntry{
+		EventType:     sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_EXFILTRATION_BLOCKED,
+		ActorSpiffeId: "spiffe://sovereign-edge/region/eu-central/cluster/c1/node/eu-bench",
+		SubjectNodeId: "eu-bench",
+		SourceRegion:  "eu-central",
+		TargetRegion:  "us-east",
+		Decision:      "DENY_AND_QUARANTINE",
+		PolicyVersion: 1,
+		Details:       "rule=eu-gdpr-block-cross-border-pii-strict",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := ledger.Append(entry); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+}

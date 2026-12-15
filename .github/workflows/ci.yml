@@ -1,0 +1,223 @@
+name: Sovereign Edge CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-test-race:
+    name: Go Race Suite & Unified Self-Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install protoc for wire-contract verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Go vet & build all planes
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Build standalone sovereign-audit binary
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go build -o /tmp/sovereign-audit ./audit-ledger/cmd/sovereign-audit
+          echo "SOVEREIGN_AUDIT_BIN=/tmp/sovereign-audit" >> "$GITHUB_ENV"
+
+      - name: Execute unified 7-invariant architecture self-check
+        env:
+          CGO_ENABLED: "1"
+        run: go run ./cmd/sovereign-devstack --self-check
+
+      - name: Run full monorepo race-detector suite (excluding polyglot Rust chaos job)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          PKGS=$(go list ./... | grep -v '/tests/chaos$')
+          go test -race -p 4 -count=1 $PKGS
+
+  go-fuzz-smoke:
+    name: Go Cryptographic & Wire Fuzz Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fuzz Ed25519 attestation & SPIFFE URI parser (5s)
+        run: go test -fuzz=^FuzzParseSPIFFEAndAttestation$ -fuzztime=5s ./control-plane/pkg/attest
+
+      - name: Fuzz Ed25519 policy bundle & compiled geo-fence evaluator (5s)
+        run: go test -fuzz=^FuzzPolicyBundleAndEvaluate$ -fuzztime=5s ./control-plane/pkg/policy
+
+      - name: Fuzz signed GeoClaimToken & bounded Zstd bomb decoder (5s)
+        run: go test -fuzz=^FuzzGatewayGeoClaimAndZstdFrame$ -fuzztime=5s ./gateway/pkg/ingest
+
+      - name: Fuzz RFC 6962 Merkle inclusion/consistency proofs & audit log (5s)
+        run: go test -fuzz=^FuzzMerkleProofsAndAuditLog$ -fuzztime=5s ./audit-ledger/pkg/service
+
+  rust-edge-agent:
+    name: Rust Edge Agent (Clippy, WAL, DLP & Polyglot TLS 1.3 E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go toolchain (for polyglot TLS 1.3 harness)
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Setup Rust stable toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: edge-agent
+
+      - name: Prebuild Go polyglot devstack binary
+        run: |
+          go build -o /tmp/sovereign-devstack ./cmd/sovereign-devstack
+          echo "SOVEREIGN_DEVSTACK_BIN=/tmp/sovereign-devstack" >> "$GITHUB_ENV"
+
+      - name: Cargo clippy (-D warnings)
+        working-directory: edge-agent
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust Edge Agent CLI self-check
+        working-directory: edge-agent
+        run: cargo run --quiet -- --self-check --region eu-central --node-id eu-edge-ci
+
+      - name: Cargo unit, crash-recovery WAL & live Rust<->Go TLS 1.3 mTLS E2E tests
+        working-directory: edge-agent
+        run: cargo test -- --nocapture
+
+  web-console:
+    name: React + TypeScript War-Room Console Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies & build production bundle (tsc + vite)
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+  chaos-and-manifests:
+    name: 8-Scenario Red-Team Chaos Suite & K8s/Compose Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: edge-agent
+
+      - name: Validate Multi-Region Docker Compose topology
+        run: docker compose -f deploy/docker-compose.yml config -q
+
+      - name: Build Rust sovereign-edge-agent & Go sovereign-audit binaries
+        run: |
+          cargo build --manifest-path edge-agent/Cargo.toml --bin sovereign-edge-agent
+          go build -o /tmp/sovereign-audit ./audit-ledger/cmd/sovereign-audit
+          echo "SOVEREIGN_EDGE_AGENT_BIN=$PWD/edge-agent/target/debug/sovereign-edge-agent" >> "$GITHUB_ENV"
+          echo "SOVEREIGN_AUDIT_BIN=/tmp/sovereign-audit" >> "$GITHUB_ENV"
+
+      - name: Execute 8-Scenario Red-Team Chaos Suite & K8s PSS/NetworkPolicy Validator
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -v -count=1 ./tests/chaos/...
+
+  docker-build-check:
+    name: Multi-Stage Non-Root Docker Build Validation
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: control-plane
+            dockerfile: deploy/docker/Dockerfile.control-plane
+          - target: gateway
+            dockerfile: deploy/docker/Dockerfile.gateway
+          - target: edge-agent
+            dockerfile: deploy/docker/Dockerfile.edge-agent
+          - target: console
+            dockerfile: deploy/docker/Dockerfile.console
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build ${{ matrix.target }} hardened non-root container image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          load: true
+          tags: sovereign-edge/${{ matrix.target }}:ci
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}

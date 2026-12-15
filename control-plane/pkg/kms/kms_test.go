@@ -220,3 +220,71 @@ func TestDEKRotationZeroReEncryptionRewrapDEKAndCryptoShredding(t *testing.T) {
 		t.Fatalf("survivor tenant affected by unrelated crypto-shredding: %v", err)
 	}
 }
+
+func BenchmarkRegionalKMSSealEnvelope4KiB(b *testing.B) {
+	regKMS, err := kms.NewRegionalKMS(kms.Config{
+		Region:              region.EUCentral,
+		GatewayID:           "gw-eu-bench",
+		MaxEncryptionsPerDEK: 1_000_000,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer regKMS.Close()
+
+	payload := bytes.Repeat([]byte("SOVEREIGN_STRICT_4KIB_TELEMETRY_"), 128) // 4096 bytes
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		seq := uint64(i + 1)
+		if _, err := regKMS.SealEnvelope(
+			region.EUCentral,
+			"tenant-bench-eu",
+			sovereignv1.DataClassification_DATA_CLASSIFICATION_SOVEREIGN_STRICT,
+			seq, seq, 16,
+			payload,
+		); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRegionalKMSOpenEnvelope4KiB(b *testing.B) {
+	regKMS, err := kms.NewRegionalKMS(kms.Config{
+		Region:            region.EUCentral,
+		GatewayID:         "gw-eu-bench",
+		MaxEncryptionsPerDEK: 1_000_000,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer regKMS.Close()
+
+	payload := bytes.Repeat([]byte("SOVEREIGN_STRICT_4KIB_TELEMETRY_"), 128) // 4096 bytes
+	env, err := regKMS.SealEnvelope(
+		region.EUCentral,
+		"tenant-bench-eu",
+		sovereignv1.DataClassification_DATA_CLASSIFICATION_SOVEREIGN_STRICT,
+		1, 16, 16,
+		payload,
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		if _, err := regKMS.OpenEnvelope(
+			env,
+			"tenant-bench-eu",
+			sovereignv1.DataClassification_DATA_CLASSIFICATION_SOVEREIGN_STRICT,
+		); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
