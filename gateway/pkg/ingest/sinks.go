@@ -107,14 +107,20 @@ func (a *MemoryAuditSink) Entries() []*sovereignv1.AuditEntry {
 }
 
 // GRPCAuditSink forwards structured security AuditEntry records to the Control Plane's
-// AuditLedgerService (RFC 6962 Merkle Transparency Log) over gRPC, optionally mirroring locally.
+// AuditLedgerService (RFC 6962 Merkle Transparency Log) over gRPC via a non-blocking bounded
+// delivery queue (so audit I/O never stalls hot-path revocation severing), draining cleanly on Close.
 type GRPCAuditSink struct {
-	conn   *grpc.ClientConn
-	client sovereignv1.AuditLedgerServiceClient
-	mirror AuditSink
+	conn      *grpc.ClientConn
+	client    sovereignv1.AuditLedgerServiceClient
+	mirror    AuditSink
+	queue     chan *sovereignv1.AuditEntry
+	mu        sync.RWMutex
+	closed    bool
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 }
 
-// NewGRPCAuditSink dials the Control Plane AuditLedgerService endpoint.
+// NewGRPCAuditSink dials the Control Plane AuditLedgerService endpoint and starts the background drain worker.
 func NewGRPCAuditSink(controlPlaneAddr string, tracing *observability.TracingProvider, mirror AuditSink, extraDialOpts ...grpc.DialOption) (*GRPCAuditSink, error) {
 	opts := make([]grpc.DialOption, 0, len(extraDialOpts)+2)
 	if len(extraDialOpts) == 0 {
@@ -129,32 +135,62 @@ func NewGRPCAuditSink(controlPlaneAddr string, tracing *observability.TracingPro
 	if err != nil {
 		return nil, err
 	}
-	return &GRPCAuditSink{
+	s := &GRPCAuditSink{
 		conn:   cc,
 		client: sovereignv1.NewAuditLedgerServiceClient(cc),
 		mirror: mirror,
-	}, nil
+		queue:  make(chan *sovereignv1.AuditEntry, 1024),
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for entry := range s.queue {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = s.client.AppendAuditEntry(ctx, &sovereignv1.AppendAuditEntryRequest{
+				Entry: entry,
+			})
+			cancel()
+		}
+	}()
+	return s, nil
 }
 
-// RecordAudit mirrors locally (if configured) and commits entry to the Control Plane Merkle Audit Ledger.
+// RecordAudit mirrors locally (if configured) and enqueues entry for durable Merkle Audit Ledger append.
 func (g *GRPCAuditSink) RecordAudit(entry *sovereignv1.AuditEntry) {
-	if entry == nil {
+	if g == nil || entry == nil {
 		return
 	}
 	if g.mirror != nil {
 		g.mirror.RecordAudit(entry)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = g.client.AppendAuditEntry(ctx, &sovereignv1.AppendAuditEntryRequest{
-		Entry: proto.Clone(entry).(*sovereignv1.AuditEntry),
-	})
+	cloned := proto.Clone(entry).(*sovereignv1.AuditEntry)
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.closed {
+		return
+	}
+	select {
+	case g.queue <- cloned:
+	default:
+		// Queue saturated under extreme storm; drop async forward rather than stalling enforcement plane
+	}
 }
 
-// Close closes the underlying Control Plane gRPC connection.
+// Close flushes queued audit entries, stops the background worker, and closes the gRPC connection.
 func (g *GRPCAuditSink) Close() error {
-	if g == nil || g.conn == nil {
+	if g == nil {
 		return nil
 	}
-	return g.conn.Close()
+	var closeErr error
+	g.closeOnce.Do(func() {
+		g.mu.Lock()
+		g.closed = true
+		close(g.queue)
+		g.mu.Unlock()
+		g.wg.Wait()
+		if g.conn != nil {
+			closeErr = g.conn.Close()
+		}
+	})
+	return closeErr
 }

@@ -1,0 +1,295 @@
+name: sovereign-edge
+
+networks:
+  net-ctrl:
+    driver: bridge
+  net-eu:
+    driver: bridge
+    internal: true
+  net-in:
+    driver: bridge
+    internal: true
+  net-us:
+    driver: bridge
+    internal: true
+
+volumes:
+  cp1-data:
+  cp2-data:
+  cp3-data:
+  nats-data:
+  clickhouse-data:
+  edge-eu-wal:
+
+services:
+  control-plane-1:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.control-plane
+    command:
+      - "--node-id=cp-node-1"
+      - "--raft-addr=0.0.0.0:17000"
+      - "--grpc-addr=0.0.0.0:18000"
+      - "--metrics-addr=0.0.0.0:18080"
+      - "--data-dir=/var/lib/sovereign"
+      - "--bootstrap=true"
+    volumes:
+      - cp1-data:/var/lib/sovereign
+    networks:
+      - net-ctrl
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  control-plane-2:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.control-plane
+    command:
+      - "--node-id=cp-node-2"
+      - "--raft-addr=0.0.0.0:17000"
+      - "--grpc-addr=0.0.0.0:18000"
+      - "--metrics-addr=0.0.0.0:18080"
+      - "--data-dir=/var/lib/sovereign"
+      - "--bootstrap=false"
+    volumes:
+      - cp2-data:/var/lib/sovereign
+    networks:
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  control-plane-3:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.control-plane
+    command:
+      - "--node-id=cp-node-3"
+      - "--raft-addr=0.0.0.0:17000"
+      - "--grpc-addr=0.0.0.0:18000"
+      - "--metrics-addr=0.0.0.0:18080"
+      - "--data-dir=/var/lib/sovereign"
+      - "--bootstrap=false"
+    volumes:
+      - cp3-data:/var/lib/sovereign
+    networks:
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  gateway-eu:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    command:
+      - "--region=eu-central"
+      - "--gateway-id=gw-eu-central"
+      - "--grpc-addr=0.0.0.0:19443"
+      - "--health-addr=0.0.0.0:19080"
+      - "--control-plane-addr=control-plane-1:18000"
+    networks:
+      - net-eu
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+      - nats-sovereign
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  gateway-in:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    command:
+      - "--region=in-west"
+      - "--gateway-id=gw-in-west"
+      - "--grpc-addr=0.0.0.0:19443"
+      - "--health-addr=0.0.0.0:19080"
+      - "--control-plane-addr=control-plane-1:18000"
+    networks:
+      - net-in
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+      - nats-sovereign
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  gateway-us:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    command:
+      - "--region=us-east"
+      - "--gateway-id=gw-us-east"
+      - "--grpc-addr=0.0.0.0:19443"
+      - "--health-addr=0.0.0.0:19080"
+      - "--control-plane-addr=control-plane-1:18000"
+    networks:
+      - net-us
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+      - nats-sovereign
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  nats-sovereign:
+    image: nats:2.10-alpine
+    command: ["-c", "/etc/nats/nats.conf"]
+    environment:
+      NATS_SYS_USER: "${NATS_SYS_USER:-sys_admin}"
+      NATS_SYS_PASSWORD: "${NATS_SYS_PASSWORD:-sovereign_sys_secret}"
+      NATS_EU_USER: "${NATS_EU_USER:-eu_svc}"
+      NATS_EU_PASSWORD: "${NATS_EU_PASSWORD:-sovereign_eu_secret}"
+      NATS_IN_USER: "${NATS_IN_USER:-in_svc}"
+      NATS_IN_PASSWORD: "${NATS_IN_PASSWORD:-sovereign_in_secret}"
+      NATS_US_USER: "${NATS_US_USER:-us_svc}"
+      NATS_US_PASSWORD: "${NATS_US_PASSWORD:-sovereign_us_secret}"
+    volumes:
+      - ./nats/nats-multi-account.conf:/etc/nats/nats.conf:ro
+      - nats-data:/data/jetstream
+    networks:
+      - net-eu
+      - net-in
+      - net-us
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    volumes:
+      - ./clickhouse/config.d/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+      - ./clickhouse/migrations/001_sovereign_telemetry.sql:/docker-entrypoint-initdb.d/001_sovereign_telemetry.sql:ro
+      - clickhouse-data:/var/lib/clickhouse
+    networks:
+      - net-eu
+      - net-in
+      - net-us
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+
+  edge-agent-eu:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.edge-agent
+    command:
+      - "--region"
+      - "eu-central"
+      - "--node-id"
+      - "eu-edge-01"
+      - "--control-plane"
+      - "control-plane-1:18000"
+      - "--gateway"
+      - "gateway-eu:19443"
+      - "--wal-dir"
+      - "/var/lib/sovereign-wal"
+    volumes:
+      - edge-eu-wal:/var/lib/sovereign-wal
+    networks:
+      - net-eu
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+      - gateway-eu
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+
+  console:
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.console
+    ports:
+      - "8080:8080"
+    networks:
+      - net-ctrl
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 192M
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=24h"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - net-ctrl
+    depends_on:
+      - control-plane-1
+      - gateway-eu
+      - gateway-in
+      - gateway-us
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+
+  grafana:
+    image: grafana/grafana-oss:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: "${GF_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${GF_ADMIN_PASSWORD:-sovereign}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    networks:
+      - net-ctrl
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M

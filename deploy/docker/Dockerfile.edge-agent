@@ -1,0 +1,19 @@
+# syntax=docker/dockerfile:1.7
+# Sovereign Edge — Hardened Multi-Stage Rust Edge Agent Image (#![forbid(unsafe_code)])
+
+FROM rust:1.85-bookworm AS builder
+WORKDIR /src
+
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
+
+COPY proto/ ./proto/
+COPY edge-agent/ ./edge-agent/
+
+RUN cargo build --release --locked --manifest-path edge-agent/Cargo.toml && \
+    strip /src/edge-agent/target/release/sovereign-edge-agent
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /src/edge-agent/target/release/sovereign-edge-agent /usr/local/bin/sovereign-edge-agent
+
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/sovereign-edge-agent"]

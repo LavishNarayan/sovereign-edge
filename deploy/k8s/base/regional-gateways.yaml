@@ -1,0 +1,326 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sovereign-gateway
+  namespace: sovereign-eu
+  labels:
+    app.kubernetes.io/name: sovereign-gateway
+    sovereign.io/jurisdiction: eu-central
+spec:
+  selector:
+    app.kubernetes.io/name: sovereign-gateway
+  ports:
+    - name: grpc-mtls
+      port: 19443
+      targetPort: 19443
+    - name: health
+      port: 19080
+      targetPort: 19080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sovereign-gateway
+  namespace: sovereign-eu
+  labels:
+    app.kubernetes.io/name: sovereign-gateway
+    app.kubernetes.io/component: gateway
+    sovereign.io/jurisdiction: eu-central
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-gateway
+        app.kubernetes.io/component: gateway
+        sovereign.io/jurisdiction: eu-central
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ghcr.io/lavishnarayan/sovereign-gateway:v1.0.0
+          args:
+            - "--region=eu-central"
+            - "--grpc-addr=0.0.0.0:19443"
+            - "--health-addr=0.0.0.0:19080"
+            - "--control-plane-addr=sovereign-control-plane.sovereign-control.svc.cluster.local:18000"
+          ports:
+            - name: grpc-mtls
+              containerPort: 19443
+            - name: health
+              containerPort: 19080
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 19080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 19080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 150m
+              memory: 96Mi
+            limits:
+              cpu: 750m
+              memory: 256Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sovereign-gateway-hpa
+  namespace: sovereign-eu
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sovereign-gateway
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sovereign-gateway
+  namespace: sovereign-in
+  labels:
+    app.kubernetes.io/name: sovereign-gateway
+    sovereign.io/jurisdiction: in-west
+spec:
+  selector:
+    app.kubernetes.io/name: sovereign-gateway
+  ports:
+    - name: grpc-mtls
+      port: 19443
+      targetPort: 19443
+    - name: health
+      port: 19080
+      targetPort: 19080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sovereign-gateway
+  namespace: sovereign-in
+  labels:
+    app.kubernetes.io/name: sovereign-gateway
+    app.kubernetes.io/component: gateway
+    sovereign.io/jurisdiction: in-west
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-gateway
+        app.kubernetes.io/component: gateway
+        sovereign.io/jurisdiction: in-west
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ghcr.io/lavishnarayan/sovereign-gateway:v1.0.0
+          args:
+            - "--region=in-west"
+            - "--grpc-addr=0.0.0.0:19443"
+            - "--health-addr=0.0.0.0:19080"
+            - "--control-plane-addr=sovereign-control-plane.sovereign-control.svc.cluster.local:18000"
+          ports:
+            - name: grpc-mtls
+              containerPort: 19443
+            - name: health
+              containerPort: 19080
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 19080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 19080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 150m
+              memory: 96Mi
+            limits:
+              cpu: 750m
+              memory: 256Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sovereign-gateway-hpa
+  namespace: sovereign-in
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sovereign-gateway
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sovereign-gateway
+  namespace: sovereign-us
+  labels:
+    app.kubernetes.io/name: sovereign-gateway
+    sovereign.io/jurisdiction: us-east
+spec:
+  selector:
+    app.kubernetes.io/name: sovereign-gateway
+  ports:
+    - name: grpc-mtls
+      port: 19443
+      targetPort: 19443
+    - name: health
+      port: 19080
+      targetPort: 19080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sovereign-gateway
+  namespace: sovereign-us
+  labels:
+    app.kubernetes.io/name: sovereign-gateway
+    app.kubernetes.io/component: gateway
+    sovereign.io/jurisdiction: us-east
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-gateway
+        app.kubernetes.io/component: gateway
+        sovereign.io/jurisdiction: us-east
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ghcr.io/lavishnarayan/sovereign-gateway:v1.0.0
+          args:
+            - "--region=us-east"
+            - "--grpc-addr=0.0.0.0:19443"
+            - "--health-addr=0.0.0.0:19080"
+            - "--control-plane-addr=sovereign-control-plane.sovereign-control.svc.cluster.local:18000"
+          ports:
+            - name: grpc-mtls
+              containerPort: 19443
+            - name: health
+              containerPort: 19080
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 19080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 19080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 150m
+              memory: 96Mi
+            limits:
+              cpu: 750m
+              memory: 256Mi
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sovereign-gateway-hpa
+  namespace: sovereign-us
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: sovereign-gateway
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1.7
+# Sovereign Edge — Hardened Multi-Stage War-Room Operations Console (Vite SPA + Go Ops API/SSE)
+
+FROM node:22-alpine AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM golang:1.24-alpine AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY proto/ ./proto/
+COPY audit-ledger/ ./audit-ledger/
+COPY telemetry-spine/ ./telemetry-spine/
+COPY control-plane/ ./control-plane/
+COPY gateway/ ./gateway/
+COPY cmd/ ./cmd/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /out/sovereign-devstack ./cmd/sovereign-devstack
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=go-builder /out/sovereign-devstack /usr/local/bin/sovereign-devstack
+COPY --from=web-builder /web/dist /app/web/dist
+
+USER 65532:65532
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/sovereign-devstack", "--demo-console", "--http-addr=0.0.0.0:8080", "--web-dist=/app/web/dist"]

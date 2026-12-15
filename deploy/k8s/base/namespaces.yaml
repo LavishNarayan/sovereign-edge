@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sovereign-control
+  labels:
+    kubernetes.io/metadata.name: sovereign-control
+    sovereign.io/plane: control
+    sovereign.io/jurisdiction: global-consensus
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sovereign-eu
+  labels:
+    kubernetes.io/metadata.name: sovereign-eu
+    sovereign.io/plane: regional-boundary
+    sovereign.io/jurisdiction: eu-central
+    sovereign.io/regime: gdpr
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sovereign-in
+  labels:
+    kubernetes.io/metadata.name: sovereign-in
+    sovereign.io/plane: regional-boundary
+    sovereign.io/jurisdiction: in-west
+    sovereign.io/regime: dpdp-rbi
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sovereign-us
+  labels:
+    kubernetes.io/metadata.name: sovereign-us
+    sovereign.io/plane: regional-boundary
+    sovereign.io/jurisdiction: us-east
+    sovereign.io/regime: fedramp
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

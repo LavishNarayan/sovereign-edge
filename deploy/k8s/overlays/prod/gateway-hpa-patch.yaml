@@ -1,0 +1,26 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sovereign-gateway-hpa
+  namespace: sovereign-eu
+spec:
+  minReplicas: 3
+  maxReplicas: 16
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sovereign-gateway-hpa
+  namespace: sovereign-in
+spec:
+  minReplicas: 3
+  maxReplicas: 16
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sovereign-gateway-hpa
+  namespace: sovereign-us
+spec:
+  minReplicas: 3
+  maxReplicas: 16

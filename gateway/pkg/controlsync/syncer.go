@@ -440,6 +440,7 @@ func (s *Syncer) runRevocationLoop(ctx context.Context) {
 			s.revocationSynced.Store(true)
 
 			nowMs := time.Now().UTC().UnixMilli()
+			var severedAudits []*sovereignv1.AuditEntry
 			for _, entry := range delta.GetEntries() {
 				if s.cfg.OnRevocationConvergence != nil && entry.GetRevokedAtUnixMs() > 0 {
 					latMs := float64(nowMs - entry.GetRevokedAtUnixMs())
@@ -452,7 +453,7 @@ func (s *Syncer) runRevocationLoop(ctx context.Context) {
 					reason := fmt.Sprintf("certificate revoked at epoch %d (%s)", entry.GetEpoch(), entry.GetReason().String())
 					severed := s.cfg.Sessions.SeverByIdentity(entry.GetNodeId(), entry.GetSpiffeId(), entry.GetCertSerialHex(), reason)
 					if severed > 0 && s.cfg.OnSevered != nil {
-						s.cfg.OnSevered(&sovereignv1.AuditEntry{
+						severedAudits = append(severedAudits, &sovereignv1.AuditEntry{
 							TimestampUnixMs: nowMs,
 							EventType:       sovereignv1.AuditEventType_AUDIT_EVENT_TYPE_CERT_REVOKED,
 							ActorSpiffeId:   entry.GetSpiffeId(),
@@ -465,6 +466,10 @@ func (s *Syncer) runRevocationLoop(ctx context.Context) {
 						})
 					}
 				}
+			}
+			// Emit audit records AFTER all compromised streams in the delta batch have been severed
+			for _, ae := range severedAudits {
+				s.cfg.OnSevered(ae)
 			}
 		}
 

@@ -1,0 +1,203 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sovereign-edge-agent
+  namespace: sovereign-eu
+  labels:
+    app.kubernetes.io/name: sovereign-edge-agent
+    app.kubernetes.io/component: edge-agent
+    sovereign.io/jurisdiction: eu-central
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-edge-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-edge-agent
+        app.kubernetes.io/component: edge-agent
+        sovereign.io/jurisdiction: eu-central
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: edge-agent
+          image: ghcr.io/lavishnarayan/sovereign-edge-agent:v1.0.0
+          args:
+            - "--region"
+            - "eu-central"
+            - "--control-plane"
+            - "sovereign-control-plane.sovereign-control.svc.cluster.local:18000"
+            - "--gateway"
+            - "sovereign-gateway.sovereign-eu.svc.cluster.local:19443"
+            - "--wal-dir"
+            - "/var/lib/sovereign-wal"
+          env:
+            - name: SOVEREIGN_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+          volumeMounts:
+            - name: edge-wal
+              mountPath: /var/lib/sovereign-wal
+      volumes:
+        - name: edge-wal
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sovereign-edge-agent
+  namespace: sovereign-in
+  labels:
+    app.kubernetes.io/name: sovereign-edge-agent
+    app.kubernetes.io/component: edge-agent
+    sovereign.io/jurisdiction: in-west
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-edge-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-edge-agent
+        app.kubernetes.io/component: edge-agent
+        sovereign.io/jurisdiction: in-west
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: edge-agent
+          image: ghcr.io/lavishnarayan/sovereign-edge-agent:v1.0.0
+          args:
+            - "--region"
+            - "in-west"
+            - "--control-plane"
+            - "sovereign-control-plane.sovereign-control.svc.cluster.local:18000"
+            - "--gateway"
+            - "sovereign-gateway.sovereign-in.svc.cluster.local:19443"
+            - "--wal-dir"
+            - "/var/lib/sovereign-wal"
+          env:
+            - name: SOVEREIGN_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+          volumeMounts:
+            - name: edge-wal
+              mountPath: /var/lib/sovereign-wal
+      volumes:
+        - name: edge-wal
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sovereign-edge-agent
+  namespace: sovereign-us
+  labels:
+    app.kubernetes.io/name: sovereign-edge-agent
+    app.kubernetes.io/component: edge-agent
+    sovereign.io/jurisdiction: us-east
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-edge-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-edge-agent
+        app.kubernetes.io/component: edge-agent
+        sovereign.io/jurisdiction: us-east
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: edge-agent
+          image: ghcr.io/lavishnarayan/sovereign-edge-agent:v1.0.0
+          args:
+            - "--region"
+            - "us-east"
+            - "--control-plane"
+            - "sovereign-control-plane.sovereign-control.svc.cluster.local:18000"
+            - "--gateway"
+            - "sovereign-gateway.sovereign-us.svc.cluster.local:19443"
+            - "--wal-dir"
+            - "/var/lib/sovereign-wal"
+          env:
+            - name: SOVEREIGN_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+          volumeMounts:
+            - name: edge-wal
+              mountPath: /var/lib/sovereign-wal
+      volumes:
+        - name: edge-wal
+          emptyDir:
+            sizeLimit: 256Mi

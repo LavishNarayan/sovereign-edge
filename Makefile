@@ -77,7 +77,13 @@ verify-phase6:
 	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./control-plane/pkg/opsapi
 	@echo "[PASS] verify-phase6 completed cleanly."
 
-verify-phase7: test-go test-rust build-web
+verify-phase7:
+	@if command -v docker >/dev/null 2>&1; then docker compose -f deploy/docker-compose.yml config -q && echo "  [OK] docker compose config validated"; fi
+	cd edge-agent && cargo clippy --all-targets -- -D warnings && cargo build --bin sovereign-edge-agent
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -v -count=1 ./tests/chaos/...
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -p 4 -count=1 ./...
 	@echo "[PASS] verify-phase7 completed cleanly."
 
 verify-phase8: proto test-go test-rust build-web

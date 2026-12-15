@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.7
+# Sovereign Edge — Hardened Multi-Stage Control Plane & Audit CLI Image
+
+FROM golang:1.24-alpine AS builder
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY proto/ ./proto/
+COPY audit-ledger/ ./audit-ledger/
+COPY telemetry-spine/ ./telemetry-spine/
+COPY control-plane/ ./control-plane/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /out/sovereign-control-plane ./control-plane/cmd/control-plane && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /out/sovereign-audit ./audit-ledger/cmd/sovereign-audit
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/sovereign-control-plane /usr/local/bin/sovereign-control-plane
+COPY --from=builder /out/sovereign-audit /usr/local/bin/sovereign-audit
+
+USER 65532:65532
+EXPOSE 17000 18000 18080
+
+ENTRYPOINT ["/usr/local/bin/sovereign-control-plane"]

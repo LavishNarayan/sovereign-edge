@@ -1,0 +1,157 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "sovereign-prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "ops" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Regional Telemetry Ingestion Rate (events/sec)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (region, classification) (rate(sovereign_telemetry_events_ingested_total[1m]))",
+          "legendFormat": "{{region}} · {{classification}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "sovereign-prom" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.001 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "title": "Geo-Fence Policy Evaluation Latency (p50 / p95 / p99 < 1 ms SLO)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(sovereign_policy_eval_duration_seconds_bucket[1m])))",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(sovereign_policy_eval_duration_seconds_bucket[1m])))",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(sovereign_policy_eval_duration_seconds_bucket[1m])))",
+          "legendFormat": "p99 (< 1ms SLO)",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "sovereign-prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 6, "x": 0, "y": 8 },
+      "id": 3,
+      "title": "Blocked Cross-Border Exfiltrations",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "sum by (region, reason) (sovereign_exfiltration_blocked_total)",
+          "legendFormat": "{{region}} ({{reason}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "sovereign-prom" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 250 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 6, "x": 6, "y": 8 },
+      "id": 4,
+      "title": "Revocation Storm Convergence p99 (< 250 ms SLO)",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(sovereign_revocation_convergence_ms_bucket[5m])))",
+          "legendFormat": "p99 convergence (ms)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "sovereign-prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 8 },
+      "id": 5,
+      "title": "Quarantined Edge Workloads by Region",
+      "type": "stat",
+      "targets": [
+        {
+          "expr": "max by (region) (sovereign_quarantined_nodes_total)",
+          "legendFormat": "{{region}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "sovereign-prom" },
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 8 },
+      "id": 6,
+      "title": "RFC 6962 Merkle Audit Tree Size (Leaves)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "max(sovereign_merkle_tree_size)",
+          "legendFormat": "Committed Merkle Leaves",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["sovereign-edge", "zero-trust", "geo-fence", "merkle"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timezone": "utc",
+  "title": "Sovereign Edge — Zero-Trust Geo-Fence & Telemetry Spine",
+  "uid": "sovereign-edge-overview",
+  "version": 1
+}

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -24,6 +25,9 @@ struct CliArgs {
     gateway: String,
     wal_dir: PathBuf,
     self_check: bool,
+    emit_count: u64,
+    emit_interval_ms: u64,
+    drain_and_exit: bool,
 }
 
 impl CliArgs {
@@ -40,6 +44,16 @@ impl CliArgs {
             .map(PathBuf::from)
             .unwrap_or_else(|_| env::temp_dir().join("sovereign-edge-wal"));
         let mut self_check = false;
+        let mut emit_count: u64 = env::var("SOVEREIGN_EMIT_COUNT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut emit_interval_ms: Option<u64> = env::var("SOVEREIGN_EMIT_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let mut drain_and_exit = env::var("SOVEREIGN_DRAIN_AND_EXIT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
 
         let args: Vec<String> = env::args().skip(1).collect();
         let mut idx = 0;
@@ -47,6 +61,10 @@ impl CliArgs {
             match args[idx].as_str() {
                 "--self-check" => {
                     self_check = true;
+                    idx += 1;
+                }
+                "--drain-and-exit" => {
+                    drain_and_exit = true;
                     idx += 1;
                 }
                 "--region" => {
@@ -77,6 +95,23 @@ impl CliArgs {
                     wal_dir = PathBuf::from(args.get(idx).ok_or("--wal-dir requires a value")?);
                     idx += 1;
                 }
+                "--emit-count" => {
+                    idx += 1;
+                    let raw = args.get(idx).ok_or("--emit-count requires a u64")?;
+                    emit_count = raw
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --emit-count '{raw}': {e}"))?;
+                    idx += 1;
+                }
+                "--emit-interval-ms" => {
+                    idx += 1;
+                    let raw = args.get(idx).ok_or("--emit-interval-ms requires a u64")?;
+                    let parsed = raw
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid --emit-interval-ms '{raw}': {e}"))?;
+                    emit_interval_ms = Some(parsed);
+                    idx += 1;
+                }
                 other => {
                     return Err(format!("unknown CLI flag: {other}"));
                 }
@@ -87,6 +122,8 @@ impl CliArgs {
             return Err(format!("unsupported --region '{region}'"));
         }
 
+        let resolved_interval = emit_interval_ms.unwrap_or(if emit_count > 0 { 10 } else { 1500 });
+
         Ok(Self {
             region,
             node_id,
@@ -94,6 +131,9 @@ impl CliArgs {
             gateway,
             wal_dir,
             self_check,
+            emit_count,
+            emit_interval_ms: resolved_interval,
+            drain_and_exit,
         })
     }
 }
@@ -175,6 +215,7 @@ fn run_self_check(cli: &CliArgs) -> Result<(), String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -222,15 +263,81 @@ async fn main() -> ExitCode {
         "Sovereign Edge Agent active; streaming telemetry over TLS 1.3 mTLS"
     );
 
-    let _ = agent
-        .ingest_payload(
-            DataClassification::Public,
-            b"agent_startup_heartbeat=1".to_vec(),
-            HashMap::new(),
-        )
-        .await;
+    if cli.emit_count > 0 {
+        for i in 1..=cli.emit_count {
+            let payload =
+                format!("edge_telemetry_idx={i} iban=DE89370400440532013000").into_bytes();
+            match agent
+                .ingest_payload(DataClassification::Public, payload, HashMap::new())
+                .await
+            {
+                Ok(seq) => {
+                    println!("WAL_COMMITTED seq_no={seq}");
+                    let _ = std::io::stdout().flush();
+                }
+                Err(err) => {
+                    eprintln!("WAL ingest error at idx {i}: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            if cli.emit_interval_ms > 0 && i < cli.emit_count {
+                tokio::time::sleep(Duration::from_millis(cli.emit_interval_ms)).await;
+            }
+        }
 
-    let _ = tokio::signal::ctrl_c().await;
+        if cli.drain_and_exit {
+            let target_seq = agent.stats().last_wal_seq_no;
+            if target_seq > 0 {
+                if let Err(err) = agent
+                    .wait_until_acked(target_seq, Duration::from_secs(30))
+                    .await
+                {
+                    eprintln!("drain_and_exit wait_until_acked({target_seq}) failed: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(3), agent.shutdown()).await;
+            println!("EDGE_AGENT_DRAINED last_seq_no={target_seq}");
+            let _ = std::io::stdout().flush();
+            return ExitCode::SUCCESS;
+        }
+
+        let _ = tokio::signal::ctrl_c().await;
+    } else if cli.drain_and_exit {
+        let target_seq = agent.stats().last_wal_seq_no;
+        if target_seq > 0 {
+            if let Err(err) = agent
+                .wait_until_acked(target_seq, Duration::from_secs(30))
+                .await
+            {
+                eprintln!("drain_and_exit recovery failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), agent.shutdown()).await;
+        println!("EDGE_AGENT_DRAINED last_seq_no={target_seq}");
+        let _ = std::io::stdout().flush();
+        return ExitCode::SUCCESS;
+    } else {
+        // Continuous daemon mode (e.g., Docker Compose / Kubernetes DaemonSet)
+        let mut interval =
+            tokio::time::interval(Duration::from_millis(cli.emit_interval_ms.max(100)));
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = interval.tick() => {
+                    let _ = agent
+                        .ingest_payload(
+                            DataClassification::Public,
+                            b"agent_daemon_heartbeat=1".to_vec(),
+                            HashMap::new(),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
     info!("received shutdown signal; draining and closing WAL handles...");
     let _ = tokio::time::timeout(Duration::from_secs(3), agent.shutdown()).await;
     ExitCode::SUCCESS

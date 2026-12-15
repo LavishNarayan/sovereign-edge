@@ -1,0 +1,182 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sovereign-control-plane
+  namespace: sovereign-control
+  labels:
+    app.kubernetes.io/name: sovereign-control-plane
+    app.kubernetes.io/component: control-plane
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: sovereign-control-plane
+  ports:
+    - name: raft
+      port: 17000
+      targetPort: 17000
+    - name: grpc
+      port: 18000
+      targetPort: 18000
+    - name: metrics
+      port: 18080
+      targetPort: 18080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sovereign-control-plane
+  namespace: sovereign-control
+  labels:
+    app.kubernetes.io/name: sovereign-control-plane
+    app.kubernetes.io/component: control-plane
+spec:
+  serviceName: sovereign-control-plane
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-control-plane
+        app.kubernetes.io/component: control-plane
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: control-plane
+          image: ghcr.io/lavishnarayan/sovereign-control-plane:v1.0.0
+          args:
+            - "--raft-addr=0.0.0.0:17000"
+            - "--grpc-addr=0.0.0.0:18000"
+            - "--metrics-addr=0.0.0.0:18080"
+            - "--data-dir=/var/lib/sovereign"
+          env:
+            - name: SOVEREIGN_CONTROL_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: raft
+              containerPort: 17000
+            - name: grpc
+              containerPort: 18000
+            - name: metrics
+              containerPort: 18080
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 18080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 18080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: raft-data
+              mountPath: /var/lib/sovereign
+  volumeClaimTemplates:
+    - metadata:
+        name: raft-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sovereign-war-room-console
+  namespace: sovereign-control
+  labels:
+    app.kubernetes.io/name: sovereign-war-room-console
+    app.kubernetes.io/component: console
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sovereign-war-room-console
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sovereign-war-room-console
+        app.kubernetes.io/component: console
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: console
+          image: ghcr.io/lavishnarayan/sovereign-console:v1.0.0
+          args:
+            - "--demo-console"
+            - "--http-addr=0.0.0.0:8080"
+            - "--web-dist=/app/web/dist"
+            - "--data-dir=/tmp/sovereign-demo"
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp-data
+              mountPath: /tmp
+      volumes:
+        - name: tmp-data
+          emptyDir:
+            sizeLimit: 256Mi

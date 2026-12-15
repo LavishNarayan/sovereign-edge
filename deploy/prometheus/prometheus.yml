@@ -1,0 +1,32 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  external_labels:
+    platform: sovereign-edge
+
+scrape_configs:
+  - job_name: "sovereign-control-plane"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "control-plane-1:18080"
+          - "control-plane-2:18080"
+          - "control-plane-3:18080"
+        labels:
+          plane: "control"
+
+  - job_name: "sovereign-gateways"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["gateway-eu:19080"]
+        labels:
+          plane: "gateway"
+          sovereign_region: "eu-central"
+      - targets: ["gateway-in:19080"]
+        labels:
+          plane: "gateway"
+          sovereign_region: "in-west"
+      - targets: ["gateway-us:19080"]
+        labels:
+          plane: "gateway"
+          sovereign_region: "us-east"

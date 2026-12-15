@@ -308,6 +308,71 @@ try {
             }
         }
 
+        "phase7" {
+            $auditBin = Join-Path $env:TEMP "sovereign-audit-phase7.exe"
+            try {
+                Invoke-Step "Validating Multi-Region Docker Compose, Dockerfiles & Grafana Dashboard JSON" {
+                    $requiredDeploy = @(
+                        "deploy/docker/Dockerfile.control-plane",
+                        "deploy/docker/Dockerfile.gateway",
+                        "deploy/docker/Dockerfile.edge-agent",
+                        "deploy/docker/Dockerfile.console",
+                        "deploy/docker-compose.yml",
+                        "deploy/prometheus/prometheus.yml",
+                        "deploy/grafana/provisioning/datasources/prometheus.yml",
+                        "deploy/grafana/provisioning/dashboards/sovereign-edge.yml",
+                        "deploy/grafana/dashboards/sovereign-edge-overview.json",
+                        "deploy/k8s/base/kustomization.yaml",
+                        "deploy/k8s/overlays/prod/kustomization.yaml"
+                    )
+                    foreach ($f in $requiredDeploy) {
+                        if (-not (Test-Path $f)) { throw "Missing Phase 7 deployment artifact: $f" }
+                        Write-Host ("  [OK] {0}" -f $f)
+                    }
+                    $null = Get-Content -Raw "deploy/grafana/dashboards/sovereign-edge-overview.json" | ConvertFrom-Json
+                    if (Get-Command docker -ErrorAction SilentlyContinue) {
+                        docker compose -f deploy/docker-compose.yml config -q
+                        if ($LASTEXITCODE -ne 0) { throw "docker compose config validation failed" }
+                        Write-Host "  [OK] docker compose -f deploy/docker-compose.yml config -q passed" -ForegroundColor Green
+                    }
+                    $global:LASTEXITCODE = 0
+                }
+
+                Invoke-Step "Building Rust sovereign-edge-agent & Go sovereign-audit Binaries" {
+                    Push-Location "edge-agent"
+                    try {
+                        cargo clippy --all-targets -- -D warnings
+                        if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+                        cargo build --bin sovereign-edge-agent
+                        if ($LASTEXITCODE -ne 0) { throw "cargo build sovereign-edge-agent failed" }
+                    } finally {
+                        Pop-Location
+                    }
+                    $edgeExe = Join-Path (Get-Location) "edge-agent\target\debug\sovereign-edge-agent.exe"
+                    if (-not (Test-Path $edgeExe)) { throw "Missing compiled Rust binary at $edgeExe" }
+                    $env:SOVEREIGN_EDGE_AGENT_BIN = $edgeExe
+
+                    go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                    go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                    go build -o $auditBin ./audit-ledger/cmd/sovereign-audit
+                    if ($LASTEXITCODE -ne 0) { throw "build sovereign-audit failed" }
+                    $env:SOVEREIGN_AUDIT_BIN = $auditBin
+                }
+
+                Invoke-Step "Phase 7 Automated 8-Scenario Red-Team Chaos Suite & K8s Restricted PSS / NetworkPolicy Validation" {
+                    go test -race -v -count=1 ./tests/chaos/...
+                    if ($LASTEXITCODE -ne 0) { throw "8-scenario red-team chaos suite failed" }
+                }
+
+                Invoke-Step "Phase 7 Full Monorepo Race-Detector Suite (go test -race ./...)" {
+                    go test -race -p 4 -count=1 ./...
+                    if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+                }
+            } finally {
+                Remove-Item -Force $auditBin -ErrorAction SilentlyContinue
+            }
+        }
+
         default {
             Invoke-Step "Running Standard Polyglot Verification ($targetPhase)" {
                 go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
