@@ -47,8 +47,9 @@ try {
         "^(5|phase5|verify-phase5)$" { $targetPhase = "phase5" }
         "^(6|phase6|verify-phase6)$" { $targetPhase = "phase6" }
         "^(7|phase7|verify-phase7)$" { $targetPhase = "phase7" }
-        "^(8|phase8|verify-phase8|bench-all)$" { $targetPhase = "phase8" }
-        default { throw "Unknown verification target '$Phase'. Expected verify-phase0 .. verify-phase8." }
+        "^(8|phase8|verify-phase8)$" { $targetPhase = "phase8" }
+        "^(bench|bench-all)$" { $targetPhase = "bench" }
+        default { throw "Unknown verification target '$Phase'. Expected verify-phase0 .. verify-phase8 or bench." }
     }
 
     Write-Host "=================================================================" -ForegroundColor Green
@@ -370,6 +371,99 @@ try {
                 }
             } finally {
                 Remove-Item -Force $auditBin -ErrorAction SilentlyContinue
+            }
+        }
+
+        "bench" {
+            Invoke-Step "Running Unified Reproducible Polyglot Benchmark Suite (cmd/sovereign-bench -> docs/BENCHMARKS.md)" {
+                go run ./cmd/sovereign-bench --write-doc docs/BENCHMARKS.md
+                if ($LASTEXITCODE -ne 0) { throw "sovereign-bench failed" }
+            }
+        }
+
+        "phase8" {
+            $auditBin = Join-Path $env:TEMP "sovereign-audit-phase8.exe"
+            $devstackBin = Join-Path $env:TEMP "sovereign-devstack-phase8.exe"
+            try {
+                Invoke-Step "Validating Documentation, Benchmarks, CI Workflow, LICENSE & Docker Compose" {
+                    $requiredFinal = @(
+                        "LICENSE",
+                        "README.md",
+                        ".github/workflows/ci.yml",
+                        "docs/ARCHITECTURE.md",
+                        "docs/THREAT_MODEL.md",
+                        "docs/PROTOCOL.md",
+                        "docs/BENCHMARKS.md"
+                    )
+                    foreach ($f in $requiredFinal) {
+                        if (-not (Test-Path $f)) { throw "Missing Phase 8 deliverable: $f" }
+                        $sz = (Get-Item $f).Length
+                        if ($sz -lt 500) { throw "Deliverable $f appears incomplete ($sz bytes)" }
+                        Write-Host ("  [OK] {0,-35} ({1,6} bytes)" -f $f, $sz)
+                    }
+                    if (Get-Command docker -ErrorAction SilentlyContinue) {
+                        docker compose -f deploy/docker-compose.yml config -q
+                        if ($LASTEXITCODE -ne 0) { throw "docker compose config failed" }
+                        Write-Host "  [OK] docker compose -f deploy/docker-compose.yml config -q passed" -ForegroundColor Green
+                    }
+                    $global:LASTEXITCODE = 0
+                }
+
+                Invoke-Step "Building Go & Rust Binaries + Running Unified --self-check Demos" {
+                    go vet ./...; if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+                    go build ./...; if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+                    go build -o $auditBin ./audit-ledger/cmd/sovereign-audit
+                    if ($LASTEXITCODE -ne 0) { throw "build sovereign-audit failed" }
+                    go build -o $devstackBin ./cmd/sovereign-devstack
+                    if ($LASTEXITCODE -ne 0) { throw "build sovereign-devstack failed" }
+                    $env:SOVEREIGN_AUDIT_BIN = $auditBin
+                    $env:SOVEREIGN_DEVSTACK_BIN = $devstackBin
+
+                    & $devstackBin --self-check
+                    if ($LASTEXITCODE -ne 0) { throw "sovereign-devstack --self-check failed" }
+
+                    Push-Location "edge-agent"
+                    try {
+                        cargo clippy --all-targets -- -D warnings
+                        if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+                        cargo build --bin sovereign-edge-agent
+                        if ($LASTEXITCODE -ne 0) { throw "cargo build sovereign-edge-agent failed" }
+                        cargo run --quiet -- --self-check --region eu-central --node-id eu-edge-01
+                        if ($LASTEXITCODE -ne 0) { throw "sovereign-edge-agent --self-check failed" }
+                    } finally {
+                        Pop-Location
+                    }
+                    $edgeExe = Join-Path (Get-Location) "edge-agent\target\debug\sovereign-edge-agent.exe"
+                    $env:SOVEREIGN_EDGE_AGENT_BIN = $edgeExe
+                }
+
+                Invoke-Step "Building Production React + TypeScript War-Room Console (tsc --noEmit && vite build)" {
+                    Push-Location "web"
+                    try {
+                        npm run build
+                        if ($LASTEXITCODE -ne 0) { throw "web npm run build failed" }
+                    } finally {
+                        Pop-Location
+                    }
+                }
+
+                Invoke-Step "Full Monorepo Go Race-Detector Suite (Phases 1-8 + 8-Scenario Red-Team Chaos + CI Schema)" {
+                    go test -race -p 4 -count=1 ./...
+                    if ($LASTEXITCODE -ne 0) { throw "go test -race failed" }
+                }
+
+                Invoke-Step "Full Rust Edge Agent Unit, WAL Crash-Recovery & Live Polyglot TLS 1.3 mTLS E2E Suite" {
+                    Push-Location "edge-agent"
+                    try {
+                        cargo test
+                        if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+                    } finally {
+                        Pop-Location
+                    }
+                }
+            } finally {
+                Remove-Item -Force $auditBin -ErrorAction SilentlyContinue
+                Remove-Item -Force $devstackBin -ErrorAction SilentlyContinue
             }
         }
 

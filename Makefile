@@ -86,11 +86,19 @@ verify-phase7:
 	CGO_ENABLED=$(CGO_ENABLED) go test -race -p 4 -count=1 ./...
 	@echo "[PASS] verify-phase7 completed cleanly."
 
-verify-phase8: proto test-go test-rust build-web
+verify-phase8:
+	CGO_ENABLED=$(CGO_ENABLED) go vet ./...
+	CGO_ENABLED=$(CGO_ENABLED) go build ./...
+	CGO_ENABLED=$(CGO_ENABLED) go run ./cmd/sovereign-devstack --self-check
+	cd edge-agent && cargo clippy --all-targets -- -D warnings
+	cd edge-agent && cargo run --quiet -- --self-check --region eu-central --node-id eu-edge-01
+	cd web && npm run build
+	CGO_ENABLED=$(CGO_ENABLED) go test -race -p 4 -count=1 ./...
+	cd edge-agent && cargo test
 	@echo "[PASS] verify-phase8 completed cleanly."
 
 bench-all:
-	CGO_ENABLED=$(CGO_ENABLED) go test -bench=. -benchmem ./...
+	CGO_ENABLED=$(CGO_ENABLED) go run ./cmd/sovereign-bench --write-doc docs/BENCHMARKS.md
 
 clean:
 	cd edge-agent && cargo clean

@@ -86,13 +86,19 @@ func TestGitHubActionsCIWorkflowAndDocumentationArtifacts(t *testing.T) {
 		t.Fatal("web-console CI job must configure actions/setup-node@v7 with node-version: '24'")
 	}
 
-	// 2. Verify LICENSE, README.md, and docs/ exist
+	// 2. Verify LICENSE, README.md, BENCHMARKS.md, and architecture docs/ADRs exist
 	for _, doc := range []string{
 		"LICENSE",
 		"README.md",
 		"docs/ARCHITECTURE.md",
 		"docs/THREAT_MODEL.md",
 		"docs/PROTOCOL.md",
+		"docs/BENCHMARKS.md",
+		"docs/adr/0001-polyglot-go-rust.md",
+		"docs/adr/0002-raft-control-plane.md",
+		"docs/adr/0003-spiffe-regional-pki.md",
+		"docs/adr/0004-wal-backpressure.md",
+		"docs/adr/0005-merkle-transparency-log.md",
 	} {
 		info, err := os.Stat(filepath.Join(root, filepath.FromSlash(doc)))
 		if err != nil || info.Size() < 300 {

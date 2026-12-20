@@ -300,7 +300,7 @@ fn run_release_benchmarks() -> Result<(), String> {
             .drain_next_batch(512)
             .map_err(|e| format!("bench WAL drain: {e}"))?
         {
-            drained_events += frame.events.len() as u64;
+            drained_events += frame.event_count as u64;
             reopened
                 .commit_ack(frame.last_seq_no)
                 .map_err(|e| format!("bench WAL ack: {e}"))?;
@@ -349,7 +349,7 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("self-check failed: {err}");
-                ExitCode::from(1);
+                ExitCode::from(1)
             }
         };
     }
@@ -359,7 +359,7 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("benchmark failed: {err}");
-                ExitCode::from(1);
+                ExitCode::from(1)
             }
         };
     }

@@ -25,6 +25,7 @@ coverage.html
 *.seg
 /data/
 /tmp/
+**/testdata/fuzz/
 
 # IDE & OS
 .DS_Store

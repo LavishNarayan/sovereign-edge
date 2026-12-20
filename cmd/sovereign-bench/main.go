@@ -136,7 +136,11 @@ func main() {
 	// 3. Build & Run Rust Edge Agent (--release) DLP & Segmented Disk WAL Benchmarks
 	fmt.Println("\n[4/5] Building & Running Rust Edge Agent (--release) Inline DLP & Segmented CRC32C+Zstd WAL Benchmarks...")
 	rustBin := buildReleaseRustEdgeAgent()
-	rawRustJSON := strings.TrimSpace(mustRunCmd(".", rustBin, "--bench"))
+	rawRustOut := strings.TrimSpace(mustRunCmd(".", rustBin, "--bench"))
+	rawRustJSON := rawRustOut
+	if idx := strings.LastIndex(rawRustOut, "{\"dlp_iters\""); idx >= 0 {
+		rawRustJSON = strings.TrimSpace(rawRustOut[idx:])
+	}
 	var rustRep rustBenchReport
 	if err := json.Unmarshal([]byte(rawRustJSON), &rustRep); err != nil {
 		fatalf("unmarshal Rust --bench JSON (%s): %v", rawRustJSON, err)
