@@ -21,7 +21,10 @@ import (
 
 	"github.com/LavishNarayan/sovereign-edge/audit-ledger/pkg/merkle"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/opsapi"
+	sovereignv1 "github.com/LavishNarayan/sovereign-edge/proto/gen/go/sovereign/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -522,4 +525,173 @@ func TestLowCPUModeAndTransientRaftLeadershipClassifier(t *testing.T) {
 	if topo.Raft.LeaderID == "" || len(topo.Regions) != 3 {
 		t.Fatalf("unexpected LowCPUMode topology: %+v", topo.Raft)
 	}
+}
+
+func TestBackgroundFleetMultiTickActiveIngestionAndQuarantineRespect(t *testing.T) {
+	tmpDir := t.TempDir()
+	stack, err := opsapi.NewLiveMultiRegionStack(opsapi.StackConfig{
+		DataDir:                 tmpDir,
+		LeafCertTTL:             2 * time.Minute,
+		EnableBackgroundTraffic: true,
+		TrafficInterval:         110 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewLiveMultiRegionStack: %v", err)
+	}
+	defer stack.Close()
+
+	srv, err := opsapi.NewServer(opsapi.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Stack:      stack,
+	})
+	if err != nil {
+		t.Fatalf("opsapi.NewServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	baseURL := srv.URL()
+
+	// Wait for initial 36 seed events (6 workloads x 6 events) to drain into ClickHouse
+	var snap opsapi.MetricsSnapshotResponse
+	seedDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(seedDeadline) {
+		getJSON(t, baseURL+"/api/v1/metrics/snapshot", &snap)
+		if snap.TotalEventsIngested >= 36 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if snap.TotalEventsIngested < 36 {
+		t.Fatalf("expected >= 36 initial seed events, got %d", snap.TotalEventsIngested)
+	}
+
+	prevIngested := snap.TotalEventsIngested
+
+	// Verify 4 consecutive background telemetry ticks:
+	//   - All 6 managed workloads remain ACTIVE (quarantined == 0)
+	//   - TotalEventsIngested strictly increases on every tick (> 36)
+	//   - BlockedExfiltrationsTotal == 0 while idle (no false geo-claim nonce replay!)
+	//   - Spine Ingestion Rate (EventsPerSec) > 0 across all ticks
+	for tick := 1; tick <= 4; tick++ {
+		tickDeadline := time.Now().Add(5 * time.Second)
+		advanced := false
+		for time.Now().Before(tickDeadline) {
+			getJSON(t, baseURL+"/api/v1/metrics/snapshot", &snap)
+			if snap.TotalEventsIngested >= prevIngested+24 {
+				advanced = true
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !advanced {
+			t.Fatalf("tick %d: TotalEventsIngested did not advance from %d (got %d, quarantined=%d, blocked=%d)",
+				tick, prevIngested, snap.TotalEventsIngested, snap.QuarantinedNodesTotal, snap.BlockedExfiltrationsTotal)
+		}
+		if snap.TotalEventsIngested <= 36 {
+			t.Fatalf("tick %d: expected TotalEventsIngested > 36, got %d", tick, snap.TotalEventsIngested)
+		}
+		if snap.QuarantinedNodesTotal != 0 {
+			t.Fatalf("tick %d: expected QuarantinedNodesTotal == 0, got %d", tick, snap.QuarantinedNodesTotal)
+		}
+		if snap.BlockedExfiltrationsTotal != 0 {
+			t.Fatalf("tick %d: expected BlockedExfiltrationsTotal == 0 while idle, got %d", tick, snap.BlockedExfiltrationsTotal)
+		}
+		if snap.EventsPerSec <= 0 {
+			t.Fatalf("tick %d: expected Spine Ingestion Rate (EventsPerSec) > 0, got %.2f", tick, snap.EventsPerSec)
+		}
+
+		var topo opsapi.TopologyResponse
+		getJSON(t, baseURL+"/api/v1/topology", &topo)
+		activeTotal := 0
+		var eu01SPIFFE string
+		for _, r := range topo.Regions {
+			if r.QuarantinedNodes != 0 || r.BlockedExfiltrations != 0 {
+				t.Fatalf("tick %d region %s unexpected quarantine/blocked: %+v", tick, r.Region, r)
+			}
+			for _, n := range r.Nodes {
+				if n.TrustState != "ACTIVE" {
+					t.Fatalf("tick %d workload %s expected ACTIVE, got %s (reason=%q)",
+						tick, n.NodeID, n.TrustState, n.QuarantineReason)
+				}
+				activeTotal++
+				if n.NodeID == "eu-edge-01" {
+					eu01SPIFFE = n.SPIFFEID
+				}
+			}
+		}
+		if activeTotal != 6 {
+			t.Fatalf("tick %d: expected all 6 managed workloads ACTIVE, got %d", tick, activeTotal)
+		}
+		_ = eu01SPIFFE
+		prevIngested = snap.TotalEventsIngested
+	}
+
+	// Intentionally quarantine eu-edge-01 via Raft ControlPlaneAdminService and verify that
+	// subsequent background ticks respect its QUARANTINED state (0 blocked spam, while the
+	// remaining 5 active workloads continue ingesting telemetry with EventsPerSec > 0).
+	var topoBeforeQ opsapi.TopologyResponse
+	getJSON(t, baseURL+"/api/v1/topology", &topoBeforeQ)
+	var eu01SPIFFE string
+	for _, r := range topoBeforeQ.Regions {
+		for _, n := range r.Nodes {
+			if n.NodeID == "eu-edge-01" {
+				eu01SPIFFE = n.SPIFFEID
+			}
+		}
+	}
+	cpConn, err := grpc.NewClient(stack.ControlPlaneAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial control plane: %v", err)
+	}
+	defer func() { _ = cpConn.Close() }()
+
+	qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err = sovereignv1.NewIdentityServiceClient(cpConn).QuarantineNode(qCtx, &sovereignv1.QuarantineNodeRequest{
+		SpiffeId:            eu01SPIFFE,
+		NodeId:              "eu-edge-01",
+		Region:              "eu-central",
+		ViolationReason:     "operator-redteam-quarantine-drill",
+		DetectedByGatewayId: "gw-eu-central",
+	})
+	qCancel()
+	if err != nil {
+		t.Fatalf("QuarantineNode(eu-edge-01): %v", err)
+	}
+
+	// Allow any single already-in-flight pulse at the exact instant of async quarantine to settle,
+	// then verify across 4+ subsequent ticks (+80 events from the 5 remaining active workloads)
+	// that BlockedExfiltrationsTotal increases by 0 (zero infinite blocked-telemetry spam).
+	time.Sleep(150 * time.Millisecond)
+	getJSON(t, baseURL+"/api/v1/metrics/snapshot", &snap)
+	baseAfterQ := snap.TotalEventsIngested
+	blockedAtQuarantine := snap.BlockedExfiltrationsTotal
+	if blockedAtQuarantine > 1 {
+		t.Fatalf("unexpected blocked count %d immediately after quarantine", blockedAtQuarantine)
+	}
+
+	postQDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(postQDeadline) {
+		getJSON(t, baseURL+"/api/v1/metrics/snapshot", &snap)
+		// 4 ticks of the remaining 5 active workloads = 4 * 5 * 4 = 80 events
+		if snap.TotalEventsIngested >= baseAfterQ+80 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if snap.TotalEventsIngested < baseAfterQ+80 {
+		t.Fatalf("expected remaining 5 active workloads to ingest >= 80 events post-quarantine, got +%d",
+			snap.TotalEventsIngested-baseAfterQ)
+	}
+	if snap.QuarantinedNodesTotal != 1 {
+		t.Fatalf("expected QuarantinedNodesTotal == 1, got %d", snap.QuarantinedNodesTotal)
+	}
+	if snap.BlockedExfiltrationsTotal != blockedAtQuarantine {
+		t.Fatalf("expected quarantined workload to be skipped cleanly without spamming blocked telemetry (was %d, climbed to %d)",
+			blockedAtQuarantine, snap.BlockedExfiltrationsTotal)
+	}
+	if snap.EventsPerSec <= 0 {
+		t.Fatalf("expected EventsPerSec > 0 with 5 active workloads, got %.2f", snap.EventsPerSec)
+	}
+	t.Logf("Multi-tick fleet regression passed: total_ingested=%d eps=%.1f quarantined=%d blocked=%d",
+		snap.TotalEventsIngested, snap.EventsPerSec, snap.QuarantinedNodesTotal, snap.BlockedExfiltrationsTotal)
 }

@@ -100,6 +100,11 @@ type regionalPlane struct {
 	walBufferedEvents atomic.Uint64
 }
 
+type epsSample struct {
+	at    time.Time
+	count uint64
+}
+
 // LiveMultiRegionStack orchestrates a real 3-node Raft Control Plane, 3 TLS 1.3 Regional Boundary
 // Gateways, Multi-Account NATS JetStream, ClickHouse Columnar Stores, and an RFC 6962 Merkle Audit
 // Ledger for the Live Operations & Red-Team War-Room Console.
@@ -131,11 +136,10 @@ type LiveMultiRegionStack struct {
 	workloads   map[string]*managedWorkload
 	chaosSeq    atomic.Uint64
 
-	rateMu          sync.Mutex
-	lastSampleTime  time.Time
-	lastSampleCount uint64
-	cachedEPS       float64
-	lastRevConvMs   float64
+	rateMu        sync.Mutex
+	epsSamples    []epsSample
+	cachedEPS     float64
+	lastRevConvMs float64
 
 	bgCancel  context.CancelFunc
 	bgWg      sync.WaitGroup
@@ -320,6 +324,7 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 	}
 
 	// 4. Attest initial fleet of 6 Zero-Trust Edge Workloads sequentially (2 per region) & seed initial telemetry
+	s.epsSamples = []epsSample{{at: time.Now().UTC(), count: 0}}
 	for _, reg := range region.SupportedRegions() {
 		for idx := 1; idx <= 2; idx++ {
 			nodeID := fmt.Sprintf("%s-edge-0%d", strings.Split(reg, "-")[0], idx)
@@ -335,8 +340,6 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 			seedCancel()
 		}
 	}
-
-	s.lastSampleTime = time.Now().UTC()
 
 	// 5. Optional background live traffic & 70%-TTL certificate auto-renewal for live War-Room demos
 	if cfg.EnableBackgroundTraffic {
@@ -365,6 +368,14 @@ func (s *LiveMultiRegionStack) EventHub() *EventHub { return s.eventHub }
 
 // AuditLedger exposes the durable RFC 6962 Merkle Audit Ledger.
 func (s *LiveMultiRegionStack) AuditLedger() *store.Ledger { return s.auditLedger }
+
+// ControlPlaneAddr returns a live Control Plane gRPC endpoint (with ForwardToLeader enabled).
+func (s *LiveMultiRegionStack) ControlPlaneAddr() string {
+	if len(s.cpServers) > 0 && s.cpServers[0] != nil {
+		return s.cpServers[0].Addr()
+	}
+	return ""
+}
 
 func (s *LiveMultiRegionStack) initRegionalPlane(ctx context.Context, reg, regimeLabel, cpAddr string) (*regionalPlane, error) {
 	gwID := "gw-" + reg
@@ -863,13 +874,23 @@ func (s *LiveMultiRegionStack) MetricsSnapshot() MetricsSnapshotResponse {
 	policyHistBuckets = mergeHistogramBuckets(policyHistBuckets, cpBkts)
 
 	s.rateMu.Lock()
-	elapsedSec := now.Sub(s.lastSampleTime).Seconds()
-	if elapsedSec >= 0.35 {
-		if totalIngested >= s.lastSampleCount {
-			s.cachedEPS = math.Round((float64(totalIngested-s.lastSampleCount)/elapsedSec)*10) / 10
-		}
-		s.lastSampleCount = totalIngested
-		s.lastSampleTime = now
+	const epsWindow = 6 * time.Second
+	if len(s.epsSamples) == 0 ||
+		now.Sub(s.epsSamples[len(s.epsSamples)-1].at) >= 80*time.Millisecond ||
+		totalIngested != s.epsSamples[len(s.epsSamples)-1].count {
+		s.epsSamples = append(s.epsSamples, epsSample{at: now, count: totalIngested})
+	}
+	cutoff := now.Add(-epsWindow)
+	pruneIdx := 0
+	for pruneIdx+1 < len(s.epsSamples) && s.epsSamples[pruneIdx+1].at.Before(cutoff) {
+		pruneIdx++
+	}
+	if pruneIdx > 0 {
+		s.epsSamples = append([]epsSample(nil), s.epsSamples[pruneIdx:]...)
+	}
+	anchor := s.epsSamples[0]
+	if dt := now.Sub(anchor.at).Seconds(); dt >= 0.02 && totalIngested >= anchor.count {
+		s.cachedEPS = math.Round((float64(totalIngested-anchor.count)/dt)*10) / 10
 	}
 	eps := s.cachedEPS
 	lastRevMs := s.lastRevConvMs
@@ -1582,13 +1603,17 @@ func (s *LiveMultiRegionStack) attestNewWorkload(ctx context.Context, nodeID, re
 }
 
 func (s *LiveMultiRegionStack) dialRegionalGateway(gwAddr string, w *managedWorkload) (*grpc.ClientConn, error) {
+	s.workloadsMu.Lock()
+	tlsCert := w.tlsCert
+	s.workloadsMu.Unlock()
+
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(s.authority.RootPEM)
 	return grpc.NewClient(
 		gwAddr,
 		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
 			RootCAs:      roots,
-			Certificates: []tls.Certificate{w.tlsCert},
+			Certificates: []tls.Certificate{tlsCert},
 			MinVersion:   tls.VersionTLS13,
 			MaxVersion:   tls.VersionTLS13,
 			ServerName:   "localhost",
@@ -1596,7 +1621,78 @@ func (s *LiveMultiRegionStack) dialRegionalGateway(gwAddr string, w *managedWork
 	)
 }
 
+// isWorkloadActive checks both Raft consensus state and the regional gateway's local quarantine
+// state so intentionally quarantined or revoked workloads are respected rather than spammed.
+func (s *LiveMultiRegionStack) isWorkloadActive(nodeID, reg, spiffeID string) bool {
+	if ref := s.currentLeaderNode(); ref != nil {
+		if rec, ok := ref.FSM().GetNode(nodeID); ok {
+			if rec.TrustState != sovereignv1.NodeTrustState_NODE_TRUST_STATE_ACTIVE {
+				return false
+			}
+		}
+	}
+	if rp, ok := s.regions[reg]; ok && rp != nil {
+		rp.gwMu.Lock()
+		gw := rp.activeGW
+		rp.gwMu.Unlock()
+		if gw != nil && gw.Quarantine() != nil {
+			if q, _ := gw.Quarantine().IsQuarantined(nodeID, spiffeID); q {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// mintFreshGeoClaimHeader mints and Ed25519-signs a brand-new single-use GeoClaimToken with a
+// fresh 16-byte cryptographic nonce and current timestamp for each unary batch transmission,
+// preserving geoverify's strict single-use anti-replay enforcement without reusing cached nonces.
+func (s *LiveMultiRegionStack) mintFreshGeoClaimHeader(ident *sovereignv1.IssuedIdentity, reg string) (string, error) {
+	if ident == nil {
+		return "", errors.New("nil workload identity")
+	}
+	allowedCIDR := "127.0.0.0/8"
+	asn := uint32(64512)
+	maxRTTUs := uint64(75_000)
+	if base := ident.GetGeoClaimToken(); base != nil {
+		if base.GetAllowedCidr() != "" {
+			allowedCIDR = base.GetAllowedCidr()
+		}
+		if base.GetAsn() != 0 {
+			asn = base.GetAsn()
+		}
+		if base.GetMaxRttUs() != 0 {
+			maxRTTUs = base.GetMaxRttUs()
+		}
+	}
+	now := time.Now().UTC()
+	expiresAt := now.Add(s.leafTTL)
+	if ident.GetNotAfterUnixMs() > now.UnixMilli() {
+		expiresAt = time.UnixMilli(ident.GetNotAfterUnixMs()).UTC()
+	}
+	freshTok, err := s.authority.SignGeoClaimToken(
+		ident.GetSpiffeId(),
+		reg,
+		allowedCIDR,
+		asn,
+		maxRTTUs,
+		now.Add(-1*time.Second),
+		expiresAt,
+	)
+	if err != nil {
+		return "", err
+	}
+	return geoverify.EncodeGeoClaimHeader(freshTok)
+}
+
 func (s *LiveMultiRegionStack) sendSeedBatch(ctx context.Context, w *managedWorkload, count int, class sovereignv1.DataClassification) error {
+	s.workloadsMu.Lock()
+	ident := w.identity
+	s.workloadsMu.Unlock()
+	if ident == nil || !s.isWorkloadActive(w.nodeID, w.region, ident.GetSpiffeId()) {
+		return nil
+	}
+
 	rp := s.regions[w.region]
 	rp.gwMu.Lock()
 	ready := rp.activeGW != nil && !rp.partitionActive.Load()
@@ -1604,6 +1700,11 @@ func (s *LiveMultiRegionStack) sendSeedBatch(ctx context.Context, w *managedWork
 	rp.gwMu.Unlock()
 	if !ready {
 		return nil
+	}
+
+	geoHdr, err := s.mintFreshGeoClaimHeader(ident, w.region)
+	if err != nil {
+		return err
 	}
 
 	cc, err := s.dialRegionalGateway(gwAddr, w)
@@ -1615,13 +1716,8 @@ func (s *LiveMultiRegionStack) sendSeedBatch(ctx context.Context, w *managedWork
 	s.workloadsMu.Lock()
 	firstSeq := w.nextSeqNo
 	w.nextSeqNo += uint64(count)
-	ident := w.identity
 	s.workloadsMu.Unlock()
 
-	geoHdr, err := geoverify.EncodeGeoClaimHeader(ident.GetGeoClaimToken())
-	if err != nil {
-		return err
-	}
 	traceParent, _, _ := observability.NewW3CTraceParent()
 	callCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(
 		geoverify.MetadataKeyGeoToken, geoHdr,
@@ -1665,16 +1761,19 @@ func (s *LiveMultiRegionStack) backgroundFleetLoop(ctx context.Context, interval
 			for i, id := range fleetIDs {
 				s.workloadsMu.Lock()
 				w := s.workloads[id]
+				var spiffeID string
+				var expMs, issMs int64
+				if w != nil && w.identity != nil {
+					spiffeID = w.identity.GetSpiffeId()
+					expMs = w.identity.GetNotAfterUnixMs()
+					issMs = w.issuedAtUnixMs
+				}
 				s.workloadsMu.Unlock()
-				if w == nil {
+				if w == nil || !s.isWorkloadActive(w.nodeID, w.region, spiffeID) {
 					continue
 				}
 				// Auto-rotate at 70% TTL so demo certificates never expire
 				nowMs := time.Now().UTC().UnixMilli()
-				s.workloadsMu.Lock()
-				expMs := w.identity.GetNotAfterUnixMs()
-				issMs := w.issuedAtUnixMs
-				s.workloadsMu.Unlock()
 				if expMs > issMs && float64(nowMs-issMs)/float64(expMs-issMs) >= 0.70 {
 					_ = s.renewManagedWorkload(ctx, w)
 				}
