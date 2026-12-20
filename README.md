@@ -7,7 +7,14 @@
 [![Audit](https://img.shields.io/badge/Transparency-RFC%206962%20Merkle-F59E0B)](https://github.com/LavishNarayan/sovereign-edge/tree/main/audit-ledger)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/LavishNarayan/sovereign-edge/blob/main/LICENSE)
 
-**Sovereign Edge** is a production-grade, multi-region distributed infrastructure platform that enforces **cryptographically provable jurisdictional data residency (geo-fencing)** and **Zero-Trust workload identity** across edge fleets (`eu-central`, `in-west`, `us-east`). It binds hierarchical SPIFFE X.509 identity, sub-millisecond compiled jurisdiction policies, per-region AES-256-GCM dual-AAD envelope encryption with on-demand crypto-shredding, crash-safe Rust edge WAL forwarding, multi-account NATS JetStream + ClickHouse analytics, and an RFC 6962 SHA-256 Merkle transparency ledger into one adversarially verified system.
+**Sovereign Edge** is a production-grade, multi-region distributed infrastructure platform that enforces **cryptographically provable jurisdictional data residency (geo-fencing)** and **Zero-Trust workload identity** across untrusted WAN links and intermittently disconnected edge fleets (`eu-central`, `in-west`, `us-east`).
+
+### Executive Overview
+
+- **Problem Solved:** Regulated edge workloads operating under **GDPR (`eu-central`)**, **India DPDP Act Sec. 16 + RBI Payment Localization (`in-west`)**, and **FedRAMP-style sovereign isolation (`us-east`)** must stream high-volume telemetry without risking cross-border data exfiltration, telemetry loss during WAN blackouts, or undetectable audit log tampering.
+- **Why Standard JWT & Firewall Approaches Fail:** Mutable HTTP headers, bearer JWTs, IP allowlists, and cooperative routing rules fail against compromised edge hosts, developer payload mislabeling (`PUBLIC` tags on PII/secrets), VPN geo-spoofing, and cross-region storage snapshots—none of them cryptographically bind TLS session establishment or ciphertext decodability to physical jurisdiction.
+- **Polyglot Go + Rust Architecture at a Glance:** Pairs a **Go 1.23+** consensus, boundary, and transparency core (**3-node Embedded Raft Control Plane**, **TLS 1.3 Region-ICA Boundary Gateways**, **HKDF-SHA256 Dual-AAD Regional KMS with Crypto-Shredding**, **Multi-Account NATS JetStream + ClickHouse**, **RFC 6962 SHA-256 Merkle Audit Ledger**, and **React/TypeScript War-Room Console**) with a **`#![forbid(unsafe_code)]` Rust** Edge Agent (**70%-TTL `ArcSwap` mTLS auto-rotation**, **inline `aho-corasick` + Mod-97/Verhoeff DLP pre-classifier**, **32-byte CRC32C+Zstd segmented disk WAL**, and **AIMD backpressure**).
+- **Verified SLOs & Adversarial Proof:** Proven via reproducible benchmarks (**`47.56 ns/op`** zero-alloc policy eval · **`14.87 ms` p99** 100-node active TLS 1.3 revocation storm convergence · **`399,755 events/sec`** sustained TLS 1.3 → Policy → KMS → NATS spine throughput · **`519,348 events/sec`** Rust `--release` inline DLP · **`+0.10 MiB`** post-GC heap delta against a `64 MiB` Zstd bomb) and an automated **8/8 Red-Team & Chaos Suite** (`0` cross-border byte leaks, `0` dropped events across WAN blackouts + hard `SIGKILL` crashes, and single-bit forensic Merkle tamper localization). See [`docs/PROJECT_DESCRIPTION.md`](docs/PROJECT_DESCRIPTION.md) for the full executive & release showcase pack.
 
 ---
 
@@ -184,6 +191,7 @@ kubectl apply -k deploy/k8s/overlays/prod
 
 ## 6. Deep-Dive Architecture Documentation & ADRs
 
+- [**Executive Project Description & `v1.0.0` Release Pack (`docs/PROJECT_DESCRIPTION.md`)**](docs/PROJECT_DESCRIPTION.md) — GitHub About metadata, executive summary, principal engineering trade-offs, and `v1.0.0` release notes.
 - [**System Architecture Specification (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Formal invariants (`INV-1`..`INV-5`), trust-boundary diagrams, Raft FSM buckets, and mTLS rotation sequence diagrams.
 - [**STRIDE Threat Model & Attack Trees (`docs/THREAT_MODEL.md`)**](docs/THREAT_MODEL.md) — Adversarial analysis, cryptographic mitigations, and residual risk boundaries.
 - [**Wire & Cryptographic Protocol Spec (`docs/PROTOCOL.md`)**](docs/PROTOCOL.md) — Canonical Ed25519 transcripts, 32-byte WAL frame binary layout, HKDF/GCM envelope structure, and RFC 6962 STH binary format.

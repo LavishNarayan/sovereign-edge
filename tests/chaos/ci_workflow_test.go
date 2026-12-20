@@ -90,6 +90,7 @@ func TestGitHubActionsCIWorkflowAndDocumentationArtifacts(t *testing.T) {
 	for _, doc := range []string{
 		"LICENSE",
 		"README.md",
+		"docs/PROJECT_DESCRIPTION.md",
 		"docs/ARCHITECTURE.md",
 		"docs/THREAT_MODEL.md",
 		"docs/PROTOCOL.md",
