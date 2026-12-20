@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,15 +29,27 @@ type PeerConfig struct {
 
 // NodeConfig configures an embedded Raft Control Plane node.
 type NodeConfig struct {
-	NodeID           string
-	DataDir          string
-	RaftBindAddr     string // Supports "127.0.0.1:0" for race-free OS-assigned ephemeral test ports
-	GRPCAddr         string
-	FastTestTimeouts bool
-	SnapshotInterval time.Duration
+	NodeID            string
+	DataDir           string
+	RaftBindAddr      string // Supports "127.0.0.1:0" for race-free OS-assigned ephemeral test ports
+	GRPCAddr          string
+	FastTestTimeouts  bool
+	LowCPUTimeouts    bool // Tuned for heavily CFS-throttled environments (e.g., Render Free 0.1 vCPU)
+	SnapshotInterval  time.Duration
 	SnapshotThreshold uint64
-	ApplyTimeout     time.Duration
-	LogOutput        io.Writer
+	ApplyTimeout      time.Duration
+	LogOutput         io.Writer
+}
+
+// IsLowCPUEnv reports whether RENDER or SOVEREIGN_LOW_CPU environment flags are active.
+func IsLowCPUEnv() bool {
+	for _, key := range []string{"RENDER", "SOVEREIGN_LOW_CPU"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+		case "true", "1", "yes":
+			return true
+		}
+	}
+	return false
 }
 
 // Node encapsulates a live embedded Raft consensus instance backed by BoltDB and file snapshots.
@@ -71,8 +84,13 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.RaftBindAddr == "" {
 		cfg.RaftBindAddr = "127.0.0.1:0"
 	}
+	lowCPU := cfg.LowCPUTimeouts || IsLowCPUEnv()
 	if cfg.ApplyTimeout <= 0 {
-		cfg.ApplyTimeout = 5 * time.Second
+		if lowCPU {
+			cfg.ApplyTimeout = 20 * time.Second
+		} else {
+			cfg.ApplyTimeout = 5 * time.Second
+		}
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
 		return nil, fmt.Errorf("mkdir raft data dir: %w", err)
@@ -92,7 +110,15 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	raftCfg.LocalID = raft.ServerID(cfg.NodeID)
 	raftCfg.Logger = logger
 
-	if cfg.FastTestTimeouts {
+	transportTimeout := 5 * time.Second
+	if lowCPU {
+		// Tolerate Linux CFS 10ms/100ms quota pauses on 0.1 vCPU hosts (e.g., Render Free Tier)
+		raftCfg.HeartbeatTimeout = 2500 * time.Millisecond
+		raftCfg.ElectionTimeout = 2500 * time.Millisecond
+		raftCfg.LeaderLeaseTimeout = 2000 * time.Millisecond
+		raftCfg.CommitTimeout = 250 * time.Millisecond
+		transportTimeout = 15 * time.Second
+	} else if cfg.FastTestTimeouts {
 		raftCfg.HeartbeatTimeout = 160 * time.Millisecond
 		raftCfg.ElectionTimeout = 160 * time.Millisecond
 		raftCfg.LeaderLeaseTimeout = 80 * time.Millisecond
@@ -109,7 +135,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bind raft tcp listener %s: %w", cfg.RaftBindAddr, err)
 	}
-	transport := raft.NewNetworkTransport(sl, 3, 5*time.Second, logOut)
+	transport := raft.NewNetworkTransport(sl, 3, transportTimeout, logOut)
 
 	snapStore, err := raft.NewFileSnapshotStoreWithLogger(cfg.DataDir, 2, logger)
 	if err != nil {

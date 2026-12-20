@@ -29,6 +29,7 @@ COPY --from=go-builder /out/sovereign-devstack /usr/local/bin/sovereign-devstack
 COPY --from=web-builder /web/dist /app/web/dist
 
 USER 65532:65532
+ENV PORT=8080
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/sovereign-devstack", "--demo-console", "--http-addr=0.0.0.0:8080", "--web-dist=/app/web/dist"]
+CMD ["/usr/local/bin/sovereign-devstack", "--demo-console", "--web-dist=/app/web/dist"]

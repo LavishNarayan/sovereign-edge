@@ -62,6 +62,7 @@ type StackConfig struct {
 	SSEHeartbeatInterval    time.Duration
 	EnableBackgroundTraffic bool
 	TrafficInterval         time.Duration
+	LowCPUMode              bool // Enables CFS-throttling-tolerant Raft timeouts & startup pacing (0.1 vCPU)
 }
 
 type managedWorkload struct {
@@ -106,6 +107,7 @@ type LiveMultiRegionStack struct {
 	dataDir     string
 	ownsDataDir bool
 	leafTTL     time.Duration
+	lowCPU      bool
 
 	authority    *pki.Authority
 	policySigner *policy.Signer
@@ -171,17 +173,20 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 		return nil, fmt.Errorf("init policy signer: %w", err)
 	}
 
+	lowCPU := cfg.LowCPUMode || raftcluster.IsLowCPUEnv()
+
 	s := &LiveMultiRegionStack{
-		dataDir:     dir,
-		ownsDataDir: ownsDir,
-		leafTTL:     leafTTL,
-		authority:   auth,
+		dataDir:      dir,
+		ownsDataDir:  ownsDir,
+		leafTTL:      leafTTL,
+		lowCPU:       lowCPU,
+		authority:    auth,
 		policySigner: polSigner,
-		cpMetrics:   cpMetrics,
-		cpTracing:   cpTracing,
-		eventHub:    hub,
-		regions:     make(map[string]*regionalPlane, 3),
-		workloads:   make(map[string]*managedWorkload),
+		cpMetrics:    cpMetrics,
+		cpTracing:    cpTracing,
+		eventHub:     hub,
+		regions:      make(map[string]*regionalPlane, 3),
+		workloads:    make(map[string]*managedWorkload),
 	}
 
 	auditDBPath := filepath.Join(dir, "audit-merkle.bolt")
@@ -208,7 +213,8 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 			NodeID:           id,
 			DataDir:          filepath.Join(dir, id),
 			RaftBindAddr:     "127.0.0.1:0",
-			FastTestTimeouts: true,
+			FastTestTimeouts: !lowCPU,
+			LowCPUTimeouts:   lowCPU,
 		})
 		if rErr != nil {
 			s.Close()
@@ -247,7 +253,14 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 		return nil, fmt.Errorf("bootstrap 3-node raft: %w", err)
 	}
 
-	leaderSrv, err := s.waitActiveLeaderServer(5 * time.Second)
+	leaderWaitTimeout := 5 * time.Second
+	stepTimeout := 5 * time.Second
+	if lowCPU {
+		leaderWaitTimeout = 30 * time.Second
+		stepTimeout = 20 * time.Second
+	}
+
+	leaderSrv, err := s.waitActiveLeaderServer(leaderWaitTimeout)
 	if err != nil {
 		s.Close()
 		return nil, err
@@ -268,12 +281,13 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 	s.policyCli = sovereignv1.NewPolicyServiceClient(cpConn)
 	s.auditCli = sovereignv1.NewAuditLedgerServiceClient(cpConn)
 
-	// Publish initial signed Sovereign Policy Bundle v1
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := s.policyCli.PublishPolicyBundle(ctx, &sovereignv1.PublishPolicyBundleRequest{
-		Rules:  policy.DefaultSovereignRules(),
-		Author: "sovereign-ops-bootstrap",
+	// Publish initial signed Sovereign Policy Bundle v1 (with retry across transient Raft leadership transitions)
+	if err := s.withRaftRetry(context.Background(), stepTimeout, func(rpcCtx context.Context) error {
+		_, pubErr := s.policyCli.PublishPolicyBundle(rpcCtx, &sovereignv1.PublishPolicyBundleRequest{
+			Rules:  policy.DefaultSovereignRules(),
+			Author: "sovereign-ops-bootstrap",
+		})
+		return pubErr
 	}); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("publish baseline policy bundle: %w", err)
@@ -295,7 +309,9 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 	}
 
 	for _, reg := range region.SupportedRegions() {
-		rp, rErr := s.initRegionalPlane(ctx, reg, regimeLabels[reg], leaderSrv.Addr())
+		regCtx, regCancel := context.WithTimeout(context.Background(), stepTimeout)
+		rp, rErr := s.initRegionalPlane(regCtx, reg, regimeLabels[reg], leaderSrv.Addr())
+		regCancel()
 		if rErr != nil {
 			s.Close()
 			return nil, fmt.Errorf("init regional plane %s: %w", reg, rErr)
@@ -303,16 +319,20 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 		s.regions[reg] = rp
 	}
 
-	// 4. Attest initial fleet of 6 Zero-Trust Edge Workloads (2 per region) & seed initial telemetry
+	// 4. Attest initial fleet of 6 Zero-Trust Edge Workloads sequentially (2 per region) & seed initial telemetry
 	for _, reg := range region.SupportedRegions() {
 		for idx := 1; idx <= 2; idx++ {
 			nodeID := fmt.Sprintf("%s-edge-0%d", strings.Split(reg, "-")[0], idx)
-			w, aErr := s.attestNewWorkload(ctx, nodeID, reg, "cluster-"+reg)
+			attCtx, attCancel := context.WithTimeout(context.Background(), stepTimeout*3)
+			w, aErr := s.attestNewWorkload(attCtx, nodeID, reg, "cluster-"+reg)
+			attCancel()
 			if aErr != nil {
 				s.Close()
 				return nil, fmt.Errorf("attest fleet workload %s: %w", nodeID, aErr)
 			}
-			_ = s.sendSeedBatch(ctx, w, 6, sovereignv1.DataClassification_DATA_CLASSIFICATION_RESTRICTED_PII)
+			seedCtx, seedCancel := context.WithTimeout(context.Background(), stepTimeout)
+			_ = s.sendSeedBatch(seedCtx, w, 6, sovereignv1.DataClassification_DATA_CLASSIFICATION_RESTRICTED_PII)
+			seedCancel()
 		}
 	}
 
@@ -321,8 +341,12 @@ func NewLiveMultiRegionStack(cfg StackConfig) (*LiveMultiRegionStack, error) {
 	// 5. Optional background live traffic & 70%-TTL certificate auto-renewal for live War-Room demos
 	if cfg.EnableBackgroundTraffic {
 		interval := cfg.TrafficInterval
-		if interval <= 0 {
-			interval = 900 * time.Millisecond
+		if interval <= 0 || (lowCPU && interval < 2500*time.Millisecond) {
+			if lowCPU {
+				interval = 2500 * time.Millisecond
+			} else {
+				interval = 900 * time.Millisecond
+			}
 		}
 		bgCtx, bgCancel := context.WithCancel(context.Background())
 		s.bgCancel = bgCancel
@@ -484,7 +508,11 @@ func (s *LiveMultiRegionStack) startRegionalGatewayLocked(rp *regionalPlane, cpA
 		return err
 	}
 
-	syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	gwSyncTimeout := 5 * time.Second
+	if s.lowCPU {
+		gwSyncTimeout = 25 * time.Second
+	}
+	syncCtx, cancel := context.WithTimeout(context.Background(), gwSyncTimeout)
 	defer cancel()
 	if err := gw.Syncer().WaitInitialSync(syncCtx, true); err != nil {
 		_ = gw.Close()
@@ -513,9 +541,108 @@ func (s *LiveMultiRegionStack) waitActiveLeaderServer(timeout time.Duration) (*c
 				return s.cpServers[i], nil
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 	}
 	return nil, errors.New("timed out waiting for 3-node Raft leader election")
+}
+
+// IsTransientRaftLeadershipErr reports whether err is a retryable Raft election, forwarding,
+// or quorum leadership transition error (e.g., under extreme CFS CPU throttling).
+func IsTransientRaftLeadershipErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.FailedPrecondition:
+	default:
+	}
+	code := status.Code(err)
+	if code == codes.Unavailable || code == codes.FailedPrecondition {
+		msg := strings.ToLower(err.Error())
+		// Do NOT retry non-leadership FailedPrecondition domain errors like policy version regression
+		if strings.Contains(msg, "policy regression") {
+			return false
+		}
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"leadership lost",
+		"leadership changed",
+		"leadership transfer",
+		"node is not the leader",
+		"not leader",
+		"no active raft leader",
+		"unable to resolve active raft leader",
+		"forwarded rpc",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *LiveMultiRegionStack) waitClusterLeaderReady(ctx context.Context) {
+	waitDur := 3 * time.Second
+	if s.lowCPU {
+		waitDur = 10 * time.Second
+	}
+	wCtx, cancel := context.WithTimeout(ctx, waitDur)
+	defer cancel()
+	for _, n := range s.cpNodes {
+		if n != nil {
+			if _, err := n.WaitForLeader(wCtx); err == nil {
+				break
+			}
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, n := range s.cpNodes {
+			if n != nil && n.IsLeader() && n.VerifyLinearizableRead() == nil {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(40 * time.Millisecond):
+		}
+	}
+}
+
+func (s *LiveMultiRegionStack) withRaftRetry(parentCtx context.Context, perAttemptTimeout time.Duration, fn func(context.Context) error) error {
+	const maxAttempts = 10
+	const retryBackoff = 300 * time.Millisecond
+	if perAttemptTimeout <= 0 {
+		if s.lowCPU {
+			perAttemptTimeout = 15 * time.Second
+		} else {
+			perAttemptTimeout = 5 * time.Second
+		}
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(parentCtx, perAttemptTimeout)
+		err := fn(attemptCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !IsTransientRaftLeadershipErr(err) || parentCtx.Err() != nil || attempt == maxAttempts {
+			return lastErr
+		}
+		select {
+		case <-parentCtx.Done():
+			return lastErr
+		case <-time.After(retryBackoff):
+		}
+		s.waitClusterLeaderReady(parentCtx)
+	}
+	return lastErr
 }
 
 func (s *LiveMultiRegionStack) currentLeaderNode() *raftcluster.Node {
@@ -1041,8 +1168,12 @@ func (s *LiveMultiRegionStack) RunRevokeStormChaos(ctx context.Context, nodeCoun
 		}(ls.stream)
 	}
 
-	batchResp, err := s.identityCli.BatchRevoke(ctx, &sovereignv1.BatchRevokeRequest{Targets: targets})
-	if err != nil {
+	var batchResp *sovereignv1.BatchRevokeResponse
+	if err := s.withRaftRetry(ctx, 0, func(rpcCtx context.Context) error {
+		var rErr error
+		batchResp, rErr = s.identityCli.BatchRevoke(rpcCtx, &sovereignv1.BatchRevokeRequest{Targets: targets})
+		return rErr
+	}); err != nil {
 		return ChaosActionResponse{}, fmt.Errorf("Raft BatchRevoke failed: %w", err)
 	}
 
@@ -1388,34 +1519,40 @@ func (s *LiveMultiRegionStack) attestNewWorkload(ctx context.Context, nodeID, re
 	if err != nil {
 		return nil, err
 	}
-	chal, err := s.identityCli.RequestChallenge(ctx, &sovereignv1.RequestChallengeRequest{
-		NodeId:                nodeID,
-		Region:                reg,
-		ClusterId:             clusterID,
-		HardwarePubkeyEd25519: hwPub,
-	})
-	if err != nil {
-		return nil, err
-	}
 	leafKey, csrDER, err := pki.GenerateWorkloadCSR(nodeID)
 	if err != nil {
 		return nil, err
 	}
-	quoteSig, err := attest.SignTranscript(hwPriv, nodeID, reg, clusterID, chal.GetNonce(), csrDER)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.identityCli.AttestNode(ctx, &sovereignv1.AttestNodeRequest{
-		ChallengeId:           chal.GetChallengeId(),
-		NodeId:                nodeID,
-		Region:                reg,
-		ClusterId:             clusterID,
-		Nonce:                 chal.GetNonce(),
-		CsrDer:                csrDER,
-		QuoteSignatureEd25519: quoteSig,
-		HardwarePubkeyEd25519: hwPub,
-		ClientSubnetCidr:      "127.0.0.0/8",
-		ClientAsn:             64512,
+
+	var resp *sovereignv1.AttestNodeResponse
+	err = s.withRaftRetry(ctx, 0, func(rpcCtx context.Context) error {
+		chal, cErr := s.identityCli.RequestChallenge(rpcCtx, &sovereignv1.RequestChallengeRequest{
+			NodeId:                nodeID,
+			Region:                reg,
+			ClusterId:             clusterID,
+			HardwarePubkeyEd25519: hwPub,
+		})
+		if cErr != nil {
+			return cErr
+		}
+		quoteSig, sErr := attest.SignTranscript(hwPriv, nodeID, reg, clusterID, chal.GetNonce(), csrDER)
+		if sErr != nil {
+			return sErr
+		}
+		var aErr error
+		resp, aErr = s.identityCli.AttestNode(rpcCtx, &sovereignv1.AttestNodeRequest{
+			ChallengeId:           chal.GetChallengeId(),
+			NodeId:                nodeID,
+			Region:                reg,
+			ClusterId:             clusterID,
+			Nonce:                 chal.GetNonce(),
+			CsrDer:                csrDER,
+			QuoteSignatureEd25519: quoteSig,
+			HardwarePubkeyEd25519: hwPub,
+			ClientSubnetCidr:      "127.0.0.0/8",
+			ClientAsn:             64512,
+		})
+		return aErr
 	})
 	if err != nil {
 		return nil, err
@@ -1542,7 +1679,11 @@ func (s *LiveMultiRegionStack) backgroundFleetLoop(ctx context.Context, interval
 					_ = s.renewManagedWorkload(ctx, w)
 				}
 				c := classes[(int(tick)+i)%len(classes)]
-				callCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				pulseTimeout := 1500 * time.Millisecond
+				if s.lowCPU {
+					pulseTimeout = 5 * time.Second
+				}
+				callCtx, cancel := context.WithTimeout(ctx, pulseTimeout)
 				_ = s.sendSeedBatch(callCtx, w, 4, c)
 				cancel()
 			}
@@ -1561,12 +1702,16 @@ func (s *LiveMultiRegionStack) renewManagedWorkload(ctx context.Context, w *mana
 	curSerial := w.identity.GetCertSerialHex()
 	s.workloadsMu.Unlock()
 
-	resp, err := s.identityCli.RenewIdentity(ctx, &sovereignv1.RenewIdentityRequest{
-		SpiffeId:         spiffe,
-		CurrentSerialHex: curSerial,
-		CsrDer:           csrDER,
-	})
-	if err != nil {
+	var resp *sovereignv1.RenewIdentityResponse
+	if err := s.withRaftRetry(ctx, 0, func(rpcCtx context.Context) error {
+		var rErr error
+		resp, rErr = s.identityCli.RenewIdentity(rpcCtx, &sovereignv1.RenewIdentityRequest{
+			SpiffeId:         spiffe,
+			CurrentSerialHex: curSerial,
+			CsrDer:           csrDER,
+		})
+		return rErr
+	}); err != nil {
 		return err
 	}
 	newTLS, err := buildWorkloadTLSCert(newKey, resp.GetIdentity())

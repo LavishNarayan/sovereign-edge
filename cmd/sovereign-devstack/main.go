@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -60,9 +61,14 @@ func main() {
 	dataDir := flag.String("data-dir", "", "Temporary data directory for Raft BoltDB")
 	demoConsole := flag.Bool("demo-console", false, "Boot full 3-node Raft + 3-region TLS 1.3 + NATS + Merkle War-Room Console on --http-addr")
 	selfCheck := flag.Bool("self-check", false, "Execute unified 7-invariant Zero-Trust architecture self-check (<15s) and exit")
-	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "HTTP bind address for --demo-console War-Room Console")
+	httpAddr := flag.String("http-addr", "127.0.0.1:8080", "HTTP bind address for --demo-console War-Room Console (honors 0.0.0.0:$PORT when omitted)")
 	webDist := flag.String("web-dist", filepath.Join("web", "dist"), "Path to compiled web/dist frontend bundle for --demo-console")
 	flag.Parse()
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
 
 	if *selfCheck {
 		if err := runUnifiedSelfCheck(); err != nil {
@@ -73,7 +79,21 @@ func main() {
 	}
 
 	if *demoConsole {
-		runDemoWarRoomConsole(*httpAddr, *webDist, *dataDir, *leafTTL)
+		resolvedAddr := *httpAddr
+		if !explicitFlags["http-addr"] {
+			if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+				resolvedAddr = "0.0.0.0:" + port
+			}
+		}
+		resolvedWebDist := *webDist
+		if !explicitFlags["web-dist"] {
+			if _, err := os.Stat(filepath.Join(resolvedWebDist, "index.html")); err != nil {
+				if _, containerErr := os.Stat("/app/web/dist/index.html"); containerErr == nil {
+					resolvedWebDist = "/app/web/dist"
+				}
+			}
+		}
+		runDemoWarRoomConsole(resolvedAddr, resolvedWebDist, *dataDir, *leafTTL)
 		return
 	}
 
@@ -388,6 +408,7 @@ func runDemoWarRoomConsole(httpAddr, webDist, dataDir string, leafTTL time.Durat
 		LeafCertTTL:             leafTTL,
 		EnableBackgroundTraffic: true,
 		TrafficInterval:         900 * time.Millisecond,
+		LowCPUMode:              true,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "boot live multi-region stack failed: %v\n", err)

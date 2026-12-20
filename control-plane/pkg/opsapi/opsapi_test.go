@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,8 @@ import (
 
 	"github.com/LavishNarayan/sovereign-edge/audit-ledger/pkg/merkle"
 	"github.com/LavishNarayan/sovereign-edge/control-plane/pkg/opsapi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func repoRootDir(t *testing.T) string {
@@ -476,5 +479,47 @@ func assertStatus(t *testing.T, method, url string, want int) {
 	defer resp.Body.Close()
 	if resp.StatusCode != want {
 		t.Fatalf("%s %s status = %d, want %d", method, url, resp.StatusCode, want)
+	}
+}
+
+func TestLowCPUModeAndTransientRaftLeadershipClassifier(t *testing.T) {
+	retryableErrs := []error{
+		status.Error(codes.FailedPrecondition, "leadership lost while committing log"),
+		status.Error(codes.Unavailable, "raft leadership changed during forwarded RPC on cp-node-2"),
+		status.Error(codes.Unavailable, "unable to resolve active raft leader for forwarding"),
+		errors.New("node is not the leader"),
+	}
+	for _, err := range retryableErrs {
+		if !opsapi.IsTransientRaftLeadershipErr(err) {
+			t.Fatalf("expected error %q to be classified as transient Raft leadership error", err)
+		}
+	}
+
+	nonRetryableErrs := []error{
+		nil,
+		status.Error(codes.PermissionDenied, "node is quarantined"),
+		status.Error(codes.AlreadyExists, "attestation challenge nonce already consumed"),
+		status.Error(codes.FailedPrecondition, "policy regression: version 1 <= current 2"),
+	}
+	for _, err := range nonRetryableErrs {
+		if opsapi.IsTransientRaftLeadershipErr(err) {
+			t.Fatalf("expected error %v NOT to be classified as transient Raft leadership error", err)
+		}
+	}
+
+	stack, err := opsapi.NewLiveMultiRegionStack(opsapi.StackConfig{
+		DataDir:                 t.TempDir(),
+		LeafCertTTL:             90 * time.Second,
+		EnableBackgroundTraffic: false,
+		LowCPUMode:              true,
+	})
+	if err != nil {
+		t.Fatalf("NewLiveMultiRegionStack(LowCPUMode=true): %v", err)
+	}
+	defer stack.Close()
+
+	topo := stack.TopologySnapshot()
+	if topo.Raft.LeaderID == "" || len(topo.Regions) != 3 {
+		t.Fatalf("unexpected LowCPUMode topology: %+v", topo.Raft)
 	}
 }
