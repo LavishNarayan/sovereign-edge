@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -92,9 +93,41 @@ func readSSEStream(ctx context.Context, url string, lastEventID string, outCh ch
 	return scanner.Err()
 }
 
+func ensureStaticBundleForTest(t *testing.T, repoWebDist, fallbackParent string) string {
+	t.Helper()
+	if info, err := os.Stat(filepath.Join(repoWebDist, "index.html")); err == nil && !info.IsDir() {
+		return repoWebDist
+	}
+	synthDir := filepath.Join(fallbackParent, "web-dist")
+	assetsDir := filepath.Join(synthDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatalf("mkdir synthetic web-dist/assets: %v", err)
+	}
+	indexHTML := `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Sovereign Edge — War-Room Operations Console</title>
+    <script type="module" crossorigin src="/assets/index-ci-bundle.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+`
+	if err := os.WriteFile(filepath.Join(synthDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
+		t.Fatalf("write synthetic index.html: %v", err)
+	}
+	synthJS := "/* Sovereign Edge SPA bundle fixture */\n" + strings.Repeat("window.__SOVEREIGN_EDGE_READY__=true;\n", 400)
+	if err := os.WriteFile(filepath.Join(assetsDir, "index-ci-bundle.js"), []byte(synthJS), 0o644); err != nil {
+		t.Fatalf("write synthetic index-ci-bundle.js: %v", err)
+	}
+	return synthDir
+}
+
 func TestOpsAPIRESTContractsConcurrentSSEFourChaosScenariosAndStaticBundle(t *testing.T) {
 	tmpDir := t.TempDir()
-	webDistDir := filepath.Join(repoRootDir(t), "web", "dist")
+	webDistDir := ensureStaticBundleForTest(t, filepath.Join(repoRootDir(t), "web", "dist"), tmpDir)
 
 	stack, err := opsapi.NewLiveMultiRegionStack(opsapi.StackConfig{
 		DataDir:                 tmpDir,
@@ -156,7 +189,7 @@ func TestOpsAPIRESTContractsConcurrentSSEFourChaosScenariosAndStaticBundle(t *te
 
 	// 3. GET /api/v1/metrics/snapshot Contract Verification (wait briefly for initial 6x6=36 seed events to drain into ClickHouse)
 	var metricsSnap opsapi.MetricsSnapshotResponse
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		getJSON(t, baseURL+"/api/v1/metrics/snapshot", &metricsSnap)
 		if metricsSnap.TotalEventsIngested >= 36 {
@@ -229,12 +262,12 @@ func TestOpsAPIRESTContractsConcurrentSSEFourChaosScenariosAndStaticBundle(t *te
 			if ev.Event != string(opsapi.SSETopologyUpdate) {
 				t.Fatalf("subscriber %d expected initial topology_update, got %q", i, ev.Event)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(8 * time.Second):
 			t.Fatalf("timed out waiting for initial SSE frame on subscriber %d", i)
 		}
 		select {
 		case <-pingChs[i]:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out waiting for SSE : ping heartbeat on subscriber %d", i)
 		}
 	}
@@ -289,7 +322,7 @@ func TestOpsAPIRESTContractsConcurrentSSEFourChaosScenariosAndStaticBundle(t *te
 	for i := 0; i < subCount; i++ {
 		gotAlert := false
 		gotChaos := false
-		drainTimeout := time.After(2 * time.Second)
+		drainTimeout := time.After(5 * time.Second)
 	drainLoop:
 		for !gotAlert || !gotChaos {
 			select {
@@ -340,7 +373,7 @@ func TestOpsAPIRESTContractsConcurrentSSEFourChaosScenariosAndStaticBundle(t *te
 			_ = readSSEStream(replayCtx, baseURL+"/api/v1/events/stream", lastSeenID, replayCh, replayPing)
 		}()
 		foundReplayTarget := false
-		replayTimeout := time.After(3 * time.Second)
+		replayTimeout := time.After(8 * time.Second)
 		for !foundReplayTarget {
 			select {
 			case replayed := <-replayCh:

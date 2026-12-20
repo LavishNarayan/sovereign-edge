@@ -1,0 +1,31 @@
+# Git & CI metadata
+/.git
+/.github
+
+# Local build outputs & heavy dependency caches
+/edge-agent/target
+/web/node_modules
+/web/dist
+/web/.vite
+/bin
+/dist
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Ephemeral runtime & fuzz data
+*.db
+*.bolt
+*.wal
+*.seg
+/data
+/tmp
+**/testdata/fuzz
+
+# Docs & test harnesses not needed inside container build contexts
+/docs
+/tests
+/scripts
